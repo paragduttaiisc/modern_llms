@@ -25,14 +25,17 @@ DATA=data/hq_mix_10B.json
 NAME=MoE-8x2-100B-QKNorm-HQ10B
 SAVE=models/$NAME
 mkdir -p "$SAVE" logs
-# Manifest of the shards from build_hq_mix.py (rsynced to data/HQ10B/)
+# Manifest of the shards from build_hq_mix.py (rsynced to data/HQ10B/). The
+# mix's own val shard is trained on too; eval uses the 100B run's val shards,
+# so both runs are measured on the same data.
 if [ ! -e "$DATA" ]; then
   python -c "
 import glob, json
-train = sorted(glob.glob('data/HQ10B/shard_*.npy'))
+train = sorted(glob.glob('data/HQ10B/shard_*.npy')) + ['data/HQ10B/val_000000.npy']
 assert len(train) >= 400, f'only {len(train)} shards in data/HQ10B'
-json.dump({'train': train, 'val': ['data/HQ10B/val_000000.npy']}, open('$DATA', 'w'), indent=1)
-print(f'wrote $DATA with {len(train)} train shards')" || exit 1
+val = json.load(open('data/llm_mix_100B.json'))['val']
+json.dump({'train': train, 'val': val}, open('$DATA', 'w'), indent=1)
+print(f'wrote $DATA with {len(train)} train shards, {len(val)} val shards')" || exit 1
 fi
 # One pass over the mix: 240 windows of 2,049 tokens per step (5 x 6 x 8).
 N_ITERS=$(python -c "
