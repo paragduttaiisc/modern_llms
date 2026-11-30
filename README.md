@@ -279,6 +279,25 @@ Measured on 8× A100-40GB (FSDP, compile, batch 4 per GPU, 25 steps):
 
 Batch 8 per GPU runs out of memory for 8/2 and 12/3 without `--activation-checkpointing`.
 
+### Continued pretraining (annealing)
+
+The last tokens of pretraining have an outsized effect on the final model, so a run can end with a short annealing phase on a smaller, higher-quality mix. `--init-from` starts a **new** run from an earlier run's checkpoint: weights, Muon momenta, AdamW moments and fp32 master weights all carry over. The step count, LR schedule and data position start fresh. Because the optimizer state carries over, no warmup is needed. `--anneal-lr-mult=0.1` replaces warmup + cosine with a schedule that starts at 0.1×, where the cosine ended. It then decays to 0 over `--n-iters` (linear, or `--anneal-shape=1-sqrt`) or stays there (`--anneal-shape=constant`).
+
+```bash
+accelerate launch --num_processes=8 train.py --fsdp <the same model flags> \
+    --init-from=models/<Run>/checkpoint-<last> --anneal-lr-mult=0.1 \
+    --shard-list-file=data/hq_mix_10B.json --val-shard-list-file=data/llm_mix_100B.json \
+    --n-iters=20345 --save-dir=models/<Run>-Anneal --resume-training \
+    --wandb-run-name="<Run>-Anneal"
+```
+
+- **Model flags:** they must match the checkpoint. Mismatched weights raise an error, and any other config difference is printed.
+- **Restarts:** with `--resume-training`, a restart resumes the new run's own latest checkpoint and ignores `--init-from`.
+- **WandB steps:** `--log-step-offset=<earlier run's last step>` adds that offset to the logged step, so the new run's curves continue where the earlier run's end. Checkpoint names and the schedule keep the new run's own step.
+- **Validation set:** `--val-shard-list-file` keeps evaluating on the pretraining validation set, so the loss curve stays comparable with the main run.
+- **Example:** `run_hq.sh` continues the 100B-token MoE on a 10B-token mix at a constant 0.1× LR, then evaluates MMLU on the result.
+- **Building the mix:** `scripts/build_hq_mix.py` downloads high-quality sources, decontaminates them against the benchmarks, tokenizes them, and writes 20M-token shards in which every shard mixes all sources.
+
 ### Multi-token prediction
 
 ```bash
@@ -389,6 +408,9 @@ Every size must give whole-number dimensions (768·f, 12·f heads, 128·f latent
 | `--effective-tokens-target` | 2¹⁹ | Tokens per optimizer step (sets gradient accumulation) |
 | `--n-iters` | 19050 | Optimizer steps (≈ 10B tokens) |
 | `--warmup-iters` / `--last-decay-iter` | 200 / 17150 | End of warmup / end of cosine decay |
+| `--init-from` | — | Start a new run from this checkpoint's weights and optimizer state |
+| `--anneal-lr-mult` / `--anneal-shape` | — / linear | No warmup; the LR multiplier starts at this value and decays to 0 (linear, 1-sqrt) or stays (constant) |
+| `--log-step-offset` | 0 | Added to the step logged to WandB |
 | `--muon-lr` / `--adamw-lr` | 0.02 / 1e-3 | Base learning rates |
 | `--muon-weight-decay` / `--adamw-weight-decay` | 0.01 / 0.1 | Weight decay |
 | `--betas` / `--optimizer-epsilon` | 0.9 0.95 / 1e-8 | AdamW betas and epsilon |
@@ -396,6 +418,7 @@ Every size must give whole-number dimensions (768·f, 12·f heads, 128·f latent
 | `--fsdp` | off | ZeRO-2 via FSDP2 (pure-bf16 weights and gradients) |
 | `--activation-checkpointing` | off | Recompute each block in backward |
 | `--shard-list-file` | `data/web_small_10B.json` | Data manifest |
+| `--val-shard-list-file` | `--shard-list-file` | Manifest whose val shards are used for eval |
 | `--interleave-shards` | 16 | Mix the windows of this many shards at a time (1 = read shards in order) |
 | `--eval-interval` / `--save-interval` | 500 / 5000 | Steps between evals / checkpoints |
 | `--resume-training` | off | Resume from the latest checkpoint in `--save-dir` |
@@ -426,6 +449,12 @@ At every eval interval, the trainer reports:
 
 - **Validation loss and perplexity**, for the full model and each Matryoshka size.
 - **HellaSwag accuracy**: the correct ending must have the lowest per-token loss of the 4 candidates.
+
+**Benchmarks after training:** `scripts/eval_harness.py` runs [lm-evaluation-harness](https://github.com/EleutherAI/lm-evaluation-harness) on a checkpoint (`pip install lm-eval`). The default tasks are 5-shot MMLU in two formats: the standard multiple-choice one, where the model picks a letter, and the cloze one, which scores the text of each answer. Small models usually score near chance on the first and show real differences on the second. It needs only forward passes, so the 2.7B MoE fits on an 8 GB GPU (about 45 min there). `--wandb-run-name` / `--wandb-step` also log the accuracies to a run's WandB charts.
+
+```bash
+python scripts/eval_harness.py --save-dir=models/<Run>/checkpoint-<step>
+```
 
 Training logs the total loss and its parts (`lm_loss`, `mtp_loss`, `router_loss`), perplexity, tokens/sec, learning rate per optimizer, and per-expert load and importance.
 

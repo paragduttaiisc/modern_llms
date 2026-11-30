@@ -16,6 +16,7 @@ to this project:
 - logging: throughput, loss components, LRs and MoE expert statistics
   (`log`, `_log_window_losses`).
 """
+import copy
 import math
 import os
 import random
@@ -27,7 +28,8 @@ from muonium import Muon
 from torch.optim.adam import adam
 from torch.optim.lr_scheduler import LambdaLR
 from torch.utils.data import DataLoader
-from transformers import Trainer
+from transformers import Trainer, TrainerCallback
+from transformers.integrations.integration_utils import WandbCallback
 
 from .data_utils import HellaswagDataset, hellaswag_collate_fn
 from .misc_utils import human_readable_numbers as hrn
@@ -213,6 +215,10 @@ class LLMTrainer(Trainer):
             matryoshka_all_sizes: bool = False,
             matryoshka_small_prob: float = 1.0,
             muon_lr_range: tuple[float, float] | None = None,
+            anneal_lr_mult: float | None = None,
+            anneal_shape: str = "linear",
+            init_optimizer_from: str | None = None,
+            log_step_offset: int = 0,
             **kwargs
     ) -> None:
         super().__init__(*args, **kwargs)
@@ -253,6 +259,25 @@ class LLMTrainer(Trainer):
         self.block_size = block_size
         self.warmup_iters = warmup_iters
         self.last_decay_iter = last_decay_iter
+        # Continued pretraining (annealing): no warmup, the LR multiplier
+        # decays from `anneal_lr_mult` to 0 over the whole run (see
+        # create_scheduler), and the optimizer state comes from an earlier
+        # run's checkpoint (see _init_optimizer_from_checkpoint).
+        if anneal_shape not in ("linear", "1-sqrt", "constant"):
+            raise ValueError(f"unknown anneal_shape {anneal_shape!r}")
+        self.anneal_lr_mult = anneal_lr_mult
+        self.anneal_shape = anneal_shape
+        self.init_optimizer_from = init_optimizer_from
+        if init_optimizer_from is not None:
+            self.add_callback(_InitOptimizerCallback(self))
+        # Continued pretraining: log to WandB (and as `iters`) at
+        # global_step + offset, so the new run's curves continue on the
+        # earlier run's step axis. Checkpoint names, the schedule and data
+        # resumption keep using the run's own step.
+        self.log_step_offset = log_step_offset
+        if log_step_offset and self.callback_handler.pop_callback(
+                WandbCallback) is not None:
+            self.add_callback(_OffsetWandbCallback(log_step_offset))
 
         self.muon_lr = muon_lr
         self.muon_lr_range = muon_lr_range
@@ -470,6 +495,27 @@ class LLMTrainer(Trainer):
                 for group in optimizer.param_groups])
             return self.lr_scheduler
 
+        if self.anneal_lr_mult is not None:
+            # Continued pretraining on new data: starts where the earlier
+            # run ended (0.1x), with no warmup, since the optimizer state is
+            # carried over. It then decays to 0 at the last step (linear,
+            # or 1-sqrt, which drops faster at the end; Hagele et al. 2024)
+            # or stays constant.
+            start = self.anneal_lr_mult
+            total = max(1, num_training_steps)
+            shape = self.anneal_shape
+
+            def anneal(step: int) -> float:
+                progress = min(step, total) / total
+                if shape == "constant":
+                    return start
+                if shape == "1-sqrt":
+                    return start * (1.0 - math.sqrt(progress))
+                return start * (1.0 - progress)
+
+            self.lr_scheduler = CPUStateLambdaLR(optimizer, lr_lambda=anneal)
+            return self.lr_scheduler
+
         warmup_iters = self.warmup_iters
         decay_end = self.last_decay_iter
 
@@ -577,6 +623,37 @@ class LLMTrainer(Trainer):
         return loss
 
     @torch.no_grad()
+    def _init_optimizer_from_checkpoint(self) -> None:
+        """Load the optimizer state of `init_optimizer_from`, keep the LR schedule.
+
+        Used for continued pretraining: the new run starts at step 0 with
+        its own schedule and data, but with the Muon momenta and the AdamW
+        moments and fp32 master weights of the earlier run, so it needs no
+        warmup. HF's loader handles FSDP-sharded optimizer state, and it
+        also loads the earlier scheduler, which is then put back to this
+        run's fresh state. Param group LRs are restored as well, because
+        the optimizer state carries the earlier run's last LRs. Called on
+        train begin (after the model and optimizer are prepared); a run
+        resumed from its own checkpoint (global_step > 0) skips it.
+        """
+        ckpt = self.init_optimizer_from
+        if ckpt is None or self.state.global_step > 0:
+            return
+        scheduler, optimizer = self.lr_scheduler, self.optimizer
+        assert scheduler is not None and optimizer is not None
+        fresh = copy.deepcopy(scheduler.state_dict())
+        super()._load_optimizer_and_scheduler(ckpt)
+        scheduler.load_state_dict(fresh)
+        for group, lr in zip(
+                optimizer.param_groups, scheduler.get_last_lr(), strict=True):
+            if isinstance(group["lr"], torch.Tensor):
+                group["lr"].fill_(lr)
+            else:
+                group["lr"] = lr
+        if self.is_world_process_zero():
+            print(f"Loaded optimizer state from {ckpt}; LRs reset to "
+                  f"{[f'{lr:.3g}' for lr in scheduler.get_last_lr()]}")
+
     def evaluate_hellaswag(self) -> float:
         """Zero-shot HellaSwag accuracy over the whole tokenized val set.
 
@@ -741,7 +818,7 @@ class LLMTrainer(Trainer):
                 steps_passed = current_step - self.log_start_steps
                 tokens_passed = self.total_tokens - self.log_start_tokens
                 if steps_passed > 0:
-                    logs["iters"] = current_step
+                    logs["iters"] = current_step + self.log_step_offset
                     logs["tokens_per_sec"] = tokens_passed / elapsed
                     logs["iters_per_sec"] = steps_passed / elapsed
                     logs["iter_time"] = elapsed / steps_passed
@@ -804,3 +881,32 @@ class LLMTrainer(Trainer):
                 logs[key[:-len("loss")] + "perplexity"] = float("inf")
 
         super().log(logs, *args, **kwargs)
+
+
+class _InitOptimizerCallback(TrainerCallback):
+    """Loads `LLMTrainer.init_optimizer_from` once training begins.
+
+    HF only loads optimizer state when resuming the same run, which would
+    also restore its step count and schedule. On train begin the model and
+    optimizer are already wrapped (FSDP, Accelerate), so HF's loader works.
+    """
+
+    def __init__(self, trainer: LLMTrainer) -> None:
+        self.trainer = trainer
+
+    def on_train_begin(self, args, state, control, **kwargs):
+        self.trainer._init_optimizer_from_checkpoint()
+
+
+class _OffsetWandbCallback(WandbCallback):
+    """HF's WandB logger with `train/global_step` shifted by a fixed offset."""
+
+    def __init__(self, step_offset: int) -> None:
+        super().__init__()
+        self.step_offset = step_offset
+
+    def on_log(self, args, state, control, model=None, logs=None, **kwargs):
+        shifted = copy.copy(state)
+        shifted.global_step = state.global_step + self.step_offset
+        return super().on_log(args, shifted, control, model=model, logs=logs,
+                              **kwargs)

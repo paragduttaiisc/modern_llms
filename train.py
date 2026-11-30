@@ -21,6 +21,16 @@ Launch with Accelerate, one process per GPU:
     # Larger models: ZeRO-2 via FSDP2 (no --mixed_precision, see main())
     accelerate launch --num_processes=8 train.py --fsdp ...
 
+Continued pretraining (annealing on a high-quality mix) starts a new run
+from the weights and optimizer state of an earlier run's checkpoint, at step
+0, with no warmup and an LR decaying from 0.1x to 0:
+
+    accelerate launch --num_processes=8 train.py --fsdp <same model flags> \
+        --init-from=models/<Run>/checkpoint-<step> --anneal-lr-mult=0.1 \
+        --shard-list-file=data/hq_mix_10B.json \
+        --val-shard-list-file=data/llm_mix_100B.json --n-iters=<steps> \
+        --save-dir=models/<NewRun> --resume-training
+
 For a quick smoke test, add `--dont-log --dont-save --dont-eval --n-iters=20
 --n-layers=2` and use fewer processes.
 """
@@ -31,6 +41,7 @@ import os
 import numpy as np
 import torch
 from accelerate import PartialState
+from safetensors.torch import load_file
 from transformers import TrainingArguments, set_seed
 
 from model import Model, ModelConfig
@@ -108,13 +119,20 @@ def main(args: argparse.Namespace):
     # Prepare data
     tokenizer = get_tokenizer()
     ckpt_path, resume_iter = None, 0
-    if args.resume_training:
+    saved_iters = [
+        int(d.split("-")[-1]) for d in os.listdir(args.save_dir)
+        if d.startswith("checkpoint-")] if os.path.isdir(args.save_dir) else []
+    if args.resume_training and (saved_iters or args.resume_iter > 0):
         # Resume from --resume-iter, or else the latest checkpoint-<step>
         # directory in --save-dir.
-        resume_iter = args.resume_iter if args.resume_iter > 0 else max([
-        int(d.split("-")[-1]) for d in os.listdir(args.save_dir)
-        if d.startswith("checkpoint-")])
+        resume_iter = args.resume_iter if args.resume_iter > 0 else max(
+            saved_iters)
         ckpt_path = os.path.join(args.save_dir, f"checkpoint-{resume_iter}")
+    elif args.resume_training and args.init_from is None:
+        raise FileNotFoundError(f"no checkpoint-* in {args.save_dir} to resume")
+    # --init-from applies only to the first launch of a continued run; a
+    # restart (with --resume-training) resumes the run's own checkpoints.
+    init_from = args.init_from if ckpt_path is None else None
     # `batch_size` here is the number of tokens consumed per optimizer step
     # (all GPUs, all micro-batches); with `resume_iter` it is used to skip
     # the shards already seen, since the HF data skipping is turned off
@@ -125,7 +143,8 @@ def main(args: argparse.Namespace):
         grad_accum_steps, interleave_shards=args.interleave_shards,
         seed=args.seed)
     valset = TokenDataset(
-        args.shard_list_file, block_size=args.block_size, subset="val")
+        args.val_shard_list_file or args.shard_list_file,
+        block_size=args.block_size, subset="val")
     if accelerator.is_main_process:
         print("Tokenizer vocab size:", hrn(tokenizer.vocab_size))
         print("Num tokens in trainset:", hrn(int(len(trainset.shard_paths) * 2e7)))
@@ -191,6 +210,29 @@ def main(args: argparse.Namespace):
     model.apply(model.weight_init)
     if torch.cuda.is_available():
         model = model.to(dtype=torch.bfloat16)  # pyright: ignore[reportCallIssue]
+
+    if init_from is not None:
+        # Continued pretraining: start from an earlier run's weights. Every
+        # rank loads the full state dict before FSDP shards it. The
+        # optimizer state is loaded by LLMTrainer once training begins.
+        state = load_file(os.path.join(init_from, "model.safetensors"))
+        missing, unexpected = model.load_state_dict(state, strict=False)
+        # The tied lm_head.weight may be saved (FSDP) or not (HF).
+        missing = [k for k in missing if k != "lm_head.weight"]
+        if missing or unexpected:
+            raise ValueError(f"{init_from} does not match the model built "
+                             f"from the CLI flags: missing {missing}, "
+                             f"unexpected {unexpected}")
+        if accelerator.is_main_process:
+            saved = ModelConfig.from_pretrained(init_from).to_dict()
+            ignored = {"transformers_version", "architectures", "dtype",
+                       "torch_dtype", "_name_or_path"}
+            diffs = {k: (saved[k], v) for k, v in model.config.to_dict().items()
+                     if k in saved and k not in ignored and saved[k] != v}
+            print(f"Initialized weights from {init_from}")
+            if diffs:
+                print("Config differs from the checkpoint's (saved, now):",
+                      diffs)
 
     if accelerator.is_main_process:
         num_params = sum(p.numel() for p in model.parameters())
@@ -258,6 +300,10 @@ def main(args: argparse.Namespace):
         matryoshka_small_prob=args.matryoshka_small_prob,
         muon_lr_range=tuple(args.muon_lr_range_test)
             if args.muon_lr_range_test else None,
+        anneal_lr_mult=args.anneal_lr_mult,
+        anneal_shape=args.anneal_shape,
+        init_optimizer_from=init_from,
+        log_step_offset=args.log_step_offset,
     )
     if accelerator.is_main_process:
         print("Starting training...")
@@ -271,6 +317,7 @@ if __name__ == "__main__":
     # Data and reproducibility
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--shard-list-file", type=str, default="data/web_small_10B.json")
+    parser.add_argument("--val-shard-list-file", type=str, default=None, help="Manifest whose val shards are used for eval (default: --shard-list-file); e.g. keep the pretraining val set while annealing on a new mix")
     parser.add_argument("--interleave-shards", type=int, default=16, help="Mix the windows of this many training shards at a time in a seeded random order, so batches mix data sources (1 = read shards in order)")
     parser.add_argument("--save-dir", type=str, default="outputs")
     # Model shape. vocab_size must match the tokenizer (49216).
@@ -337,6 +384,11 @@ if __name__ == "__main__":
     parser.add_argument("--n-iters", type=int, default=19050)
     parser.add_argument("--warmup-iters", type=int, default=200)
     parser.add_argument("--last-decay-iter", type=int, default=17150)
+    # Continued pretraining: a new run from an earlier run's checkpoint
+    parser.add_argument("--init-from", type=str, default=None, help="Checkpoint dir of an earlier run: start a new run (step 0, fresh schedule and data) from its weights and optimizer state")
+    parser.add_argument("--anneal-lr-mult", type=float, default=None, help="Continued-pretraining schedule instead of warmup + cosine: no warmup, the LR multiplier starts at this value (0.1 = where the cosine ends) and follows --anneal-shape")
+    parser.add_argument("--anneal-shape", choices=["linear", "1-sqrt", "constant"], default="linear", help="--anneal-lr-mult decays to 0 over --n-iters (linear or 1-sqrt) or stays constant")
+    parser.add_argument("--log-step-offset", type=int, default=0, help="Add this to the step logged to WandB (and `iters`), e.g. the earlier run's last step, so curves line up")
     # Logging / checkpoints / resuming
     parser.add_argument("--log-interval", type=int, default=10)
     parser.add_argument("--eval-interval", type=int, default=500)
