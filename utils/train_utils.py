@@ -217,6 +217,7 @@ class LLMTrainer(Trainer):
             muon_lr_range: tuple[float, float] | None = None,
             anneal_lr_mult: float | None = None,
             anneal_shape: str = "linear",
+            anneal_final_mult: float = 0.0,
             init_optimizer_from: str | None = None,
             log_step_offset: int = 0,
             **kwargs
@@ -260,13 +261,15 @@ class LLMTrainer(Trainer):
         self.warmup_iters = warmup_iters
         self.last_decay_iter = last_decay_iter
         # Continued pretraining (annealing): no warmup, the LR multiplier
-        # decays from `anneal_lr_mult` to 0 over the whole run (see
+        # decays from `anneal_lr_mult` to `anneal_final_mult` over the whole
+        # run (see
         # create_scheduler), and the optimizer state comes from an earlier
         # run's checkpoint (see _init_optimizer_from_checkpoint).
         if anneal_shape not in ("linear", "1-sqrt", "constant"):
             raise ValueError(f"unknown anneal_shape {anneal_shape!r}")
         self.anneal_lr_mult = anneal_lr_mult
         self.anneal_shape = anneal_shape
+        self.anneal_final_mult = anneal_final_mult
         self.init_optimizer_from = init_optimizer_from
         if init_optimizer_from is not None:
             self.add_callback(_InitOptimizerCallback(self))
@@ -498,10 +501,11 @@ class LLMTrainer(Trainer):
         if self.anneal_lr_mult is not None:
             # Continued pretraining on new data: starts where the earlier
             # run ended (0.1x), with no warmup, since the optimizer state is
-            # carried over. It then decays to 0 at the last step (linear,
-            # or 1-sqrt, which drops faster at the end; Hagele et al. 2024)
-            # or stays constant.
+            # carried over. It then decays to `anneal_final_mult` (default
+            # 0) at the last step (linear, or 1-sqrt, which drops faster at
+            # the start and end; Hagele et al. 2024) or stays constant.
             start = self.anneal_lr_mult
+            final = self.anneal_final_mult
             total = max(1, num_training_steps)
             shape = self.anneal_shape
 
@@ -510,8 +514,8 @@ class LLMTrainer(Trainer):
                 if shape == "constant":
                     return start
                 if shape == "1-sqrt":
-                    return start * (1.0 - math.sqrt(progress))
-                return start * (1.0 - progress)
+                    return final + (start - final) * (1.0 - math.sqrt(progress))
+                return final + (start - final) * (1.0 - progress)
 
             self.lr_scheduler = CPUStateLambdaLR(optimizer, lr_lambda=anneal)
             return self.lr_scheduler

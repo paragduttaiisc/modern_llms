@@ -281,7 +281,7 @@ Batch 8 per GPU runs out of memory for 8/2 and 12/3 without `--activation-checkp
 
 ### Continued pretraining (annealing)
 
-The last tokens of pretraining have an outsized effect on the final model, so a run can end with a short annealing phase on a smaller, higher-quality mix. `--init-from` starts a **new** run from an earlier run's checkpoint: weights, Muon momenta, AdamW moments and fp32 master weights all carry over. The step count, LR schedule and data position start fresh. Because the optimizer state carries over, no warmup is needed. `--anneal-lr-mult=0.1` replaces warmup + cosine with a schedule that starts at 0.1×, where the cosine ended. It then decays to 0 over `--n-iters` (linear, or `--anneal-shape=1-sqrt`) or stays there (`--anneal-shape=constant`).
+The last tokens of pretraining have an outsized effect on the final model, so a run can end with a short annealing phase on a smaller, higher-quality mix. `--init-from` starts a **new** run from an earlier run's checkpoint: weights, Muon momenta, AdamW moments and fp32 master weights all carry over. The step count, LR schedule and data position start fresh. Because the optimizer state carries over, no warmup is needed. `--anneal-lr-mult=0.1` replaces warmup + cosine with a schedule that starts at 0.1×, where the cosine ended. It then decays to 0 (or `--anneal-final-mult`) over `--n-iters` (linear, or `--anneal-shape=1-sqrt`) or stays there (`--anneal-shape=constant`).
 
 ```bash
 accelerate launch --num_processes=8 train.py --fsdp <the same model flags> \
@@ -295,7 +295,7 @@ accelerate launch --num_processes=8 train.py --fsdp <the same model flags> \
 - **Restarts:** with `--resume-training`, a restart resumes the new run's own latest checkpoint and ignores `--init-from`.
 - **WandB steps:** `--log-step-offset=<earlier run's last step>` adds that offset to the logged step, so the new run's curves continue where the earlier run's end. Checkpoint names and the schedule keep the new run's own step.
 - **Validation set:** `--val-shard-list-file` keeps evaluating on the pretraining validation set, so the loss curve stays comparable with the main run.
-- **Example:** `run_hq.sh` continues the 100B-token MoE on a 10B-token mix at a constant 0.1× LR, then evaluates MMLU on the result.
+- **Example:** `run_hq.sh` continues the 100B-token MoE on a 10B-token mix with the LR decaying from 0.1× to 0.001× (`1-sqrt`), then evaluates MMLU on the result.
 - **Building the mix:** `scripts/build_hq_mix.py` downloads high-quality sources, decontaminates them against the benchmarks, tokenizes them, and writes 20M-token shards in which every shard mixes all sources.
 
 ### Multi-token prediction
@@ -409,7 +409,8 @@ Every size must give whole-number dimensions (768·f, 12·f heads, 128·f latent
 | `--n-iters` | 19050 | Optimizer steps (≈ 10B tokens) |
 | `--warmup-iters` / `--last-decay-iter` | 200 / 17150 | End of warmup / end of cosine decay |
 | `--init-from` | — | Start a new run from this checkpoint's weights and optimizer state |
-| `--anneal-lr-mult` / `--anneal-shape` | — / linear | No warmup; the LR multiplier starts at this value and decays to 0 (linear, 1-sqrt) or stays (constant) |
+| `--anneal-lr-mult` / `--anneal-shape` | — / linear | No warmup; the LR multiplier starts at this value and decays to `--anneal-final-mult` (linear, 1-sqrt) or stays (constant) |
+| `--anneal-final-mult` | 0 | LR multiplier the decay reaches at the last step |
 | `--log-step-offset` | 0 | Added to the step logged to WandB |
 | `--muon-lr` / `--adamw-lr` | 0.02 / 1e-3 | Base learning rates |
 | `--muon-weight-decay` / `--adamw-weight-decay` | 0.01 / 0.1 | Weight decay |

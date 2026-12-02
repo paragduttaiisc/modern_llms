@@ -302,6 +302,7 @@ def main(args: argparse.Namespace):
             if args.muon_lr_range_test else None,
         anneal_lr_mult=args.anneal_lr_mult,
         anneal_shape=args.anneal_shape,
+        anneal_final_mult=args.anneal_final_mult,
         init_optimizer_from=init_from,
         log_step_offset=args.log_step_offset,
     )
@@ -387,7 +388,8 @@ if __name__ == "__main__":
     # Continued pretraining: a new run from an earlier run's checkpoint
     parser.add_argument("--init-from", type=str, default=None, help="Checkpoint dir of an earlier run: start a new run (step 0, fresh schedule and data) from its weights and optimizer state")
     parser.add_argument("--anneal-lr-mult", type=float, default=None, help="Continued-pretraining schedule instead of warmup + cosine: no warmup, the LR multiplier starts at this value (0.1 = where the cosine ends) and follows --anneal-shape")
-    parser.add_argument("--anneal-shape", choices=["linear", "1-sqrt", "constant"], default="linear", help="--anneal-lr-mult decays to 0 over --n-iters (linear or 1-sqrt) or stays constant")
+    parser.add_argument("--anneal-shape", choices=["linear", "1-sqrt", "constant"], default="linear", help="--anneal-lr-mult decays to --anneal-final-mult over --n-iters (linear or 1-sqrt) or stays constant")
+    parser.add_argument("--anneal-final-mult", type=float, default=0.0, help="LR multiplier that --anneal-shape linear/1-sqrt reaches at the last step (e.g. 0.001)")
     parser.add_argument("--log-step-offset", type=int, default=0, help="Add this to the step logged to WandB (and `iters`), e.g. the earlier run's last step, so curves line up")
     # Logging / checkpoints / resuming
     parser.add_argument("--log-interval", type=int, default=10)

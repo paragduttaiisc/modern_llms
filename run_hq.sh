@@ -5,7 +5,10 @@
 # Dolmino math, Wikipedia, StackExchange; every shard mixes all sources).
 #
 # Starts from the 100B run's last checkpoint with its weights and optimizer
-# state, so there is no warmup, and keeps the LR it ended with (0.1x) constant.
+# state, so there is no warmup. The LR starts where the 100B run ended (0.1x)
+# and decays to 0.001x as 0.001 + 0.099 * (1 - sqrt(progress)) over the mix
+# (a WSD-style cooldown: the 100B run's loss had plateaued at the constant
+# 0.1x).
 # WandB steps continue from 203,400, where the 100B run ended. Eval uses the
 # 100B run's validation set, so the two loss curves are comparable. Same model
 # flags and tokens per step (491,520) as run_100b.sh; ~24 h on 8x A100-40GB.
@@ -50,7 +53,7 @@ for attempt in 1 2 3 4 5; do
       --kv-latent-size=384 --mlp-hidden-size=4096 --n-experts=8 --n-active-experts=2 \
       --batch-size=5 --grad-accum-steps=6 --shard-list-file="$DATA" \
       --val-shard-list-file=data/llm_mix_100B.json \
-      --init-from="$INIT" --anneal-lr-mult=0.1 --anneal-shape=constant \
+      --init-from="$INIT" --anneal-lr-mult=0.1 --anneal-shape=1-sqrt --anneal-final-mult=0.001 \
       --log-step-offset=$INIT_STEP --n-iters="$N_ITERS" \
       --eval-interval=2000 --save-interval=1000 --save-dir="$SAVE" \
       --wandb-run-name="$NAME" --resume-training 2>&1 | tee -a "logs/$NAME.log"
