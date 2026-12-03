@@ -535,6 +535,8 @@ class LLMTrainer(Trainer):
                     (step - warmup_iters) / (decay_end - warmup_iters)
                 cosine = 0.5 * (1.0 + math.cos(math.pi * decay_progress))
                 return 0.1 + 0.9 * cosine
+            # Only reached when last_decay_iter < n_iters; by default the
+            # cosine ends at the last step
             return 0.1
 
         self.lr_scheduler = CPUStateLambdaLR(optimizer, lr_lambda=lr_lambda)

@@ -381,10 +381,10 @@ if __name__ == "__main__":
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--effective-tokens-target", type=int, default=2**19)
     # Schedule: optimizer steps, linear warmup, cosine decay to 0.1x LR at
-    # --last-decay-iter, then constant
+    # --last-decay-iter (default: the last step), then constant
     parser.add_argument("--n-iters", type=int, default=19050)
     parser.add_argument("--warmup-iters", type=int, default=200)
-    parser.add_argument("--last-decay-iter", type=int, default=17150)
+    parser.add_argument("--last-decay-iter", type=int, default=None, help="Step where the cosine reaches 0.1x and the LR stays constant after it (default: --n-iters, so it decays until the end)")
     # Continued pretraining: a new run from an earlier run's checkpoint
     parser.add_argument("--init-from", type=str, default=None, help="Checkpoint dir of an earlier run: start a new run (step 0, fresh schedule and data) from its weights and optimizer state")
     parser.add_argument("--anneal-lr-mult", type=float, default=None, help="Continued-pretraining schedule instead of warmup + cosine: no warmup, the LR multiplier starts at this value (0.1 = where the cosine ends) and follows --anneal-shape")
@@ -404,4 +404,6 @@ if __name__ == "__main__":
     parser.add_argument("--wandb-project", type=str, default="improved-transformer")
     parser.add_argument("--wandb-entity", type=str, default="statsml-csa-iisc")
     args = parser.parse_args()
+    if args.last_decay_iter is None:
+        args.last_decay_iter = args.n_iters
     main(args)

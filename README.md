@@ -167,7 +167,7 @@ One [muonium](https://pypi.org/project/muonium/) `Muon` optimizer with a differe
 | MoE expert weights (3-D) | Muon, per expert |
 | Embedding / LM head, routers, mHC, norms and other 1-D params | AdamW (weight decay only for ≥ 2-D) |
 
-Muon momentum and AdamW moments are kept in fp32. The AdamW parameters also keep an fp32 master copy: with bf16 weights alone, an AdamW step of ~1e-3 on a norm gain of 1.0 is smaller than half a bf16 step and is rounded away, so the gains never trained. All groups share one learning-rate schedule (linear warmup, cosine decay to 0.1×, then constant) with separate base learning rates (`--muon-lr`, `--adamw-lr`).
+Muon momentum and AdamW moments are kept in fp32. The AdamW parameters also keep an fp32 master copy: with bf16 weights alone, an AdamW step of ~1e-3 on a norm gain of 1.0 is smaller than half a bf16 step and is rounded away, so the gains never trained. All groups share one learning-rate schedule (linear warmup, then cosine decay to 0.1× at the last step) with separate base learning rates (`--muon-lr`, `--adamw-lr`).
 
 </details>
 
@@ -258,14 +258,14 @@ accelerate launch --num_processes=8 --mixed_precision=bf16 train.py \
 - **Precision:** weights and gradients stay bf16. Mixed precision is turned off, so Accelerate doesn't upcast them to fp32; the loss and softmaxes still run in fp32.
 - **Memory:** `--activation-checkpointing` recomputes each block in the backward pass to save activation memory.
 
-Example: a GPT-3 Large-shaped MoE (24 layers, d_model 1536, 16 heads of 96) with 8 experts, 2 active per token: **2.72B total / 0.85B active parameters**, trained on 100B tokens with a GPT-3-style schedule (0.5M tokens per step, 375M-token warmup, cosine decay to 10% at 260/300 of training).
+Example: a GPT-3 Large-shaped MoE (24 layers, d_model 1536, 16 heads of 96) with 8 experts, 2 active per token: **2.72B total / 0.85B active parameters**, trained on 100B tokens with a GPT-3-style schedule (0.5M tokens per step, 375M-token warmup), except that the cosine decays to 10% at the last step rather than at 260/300 of training.
 
 ```bash
 accelerate launch --num_processes=8 train.py --fsdp \
     --embed-size=1536 --n-layers=24 --n-heads=16 --attn-head-size=96 --rope-size=32 \
     --kv-latent-size=384 --mlp-hidden-size=4096 --n-experts=8 --n-active-experts=2 \
     --batch-size=4 --shard-list-file=data/llm_mix_100B.json \
-    --n-iters=190735 --warmup-iters=715 --last-decay-iter=165300 \
+    --n-iters=190735 --warmup-iters=715 \
     --eval-interval=2000 --save-interval=5000 --wandb-run-name="<RunName>"
 ```
 
@@ -407,7 +407,7 @@ Every size must give whole-number dimensions (768·f, 12·f heads, 128·f latent
 | `--batch-size` | 16 | Sequences per GPU per micro-batch |
 | `--effective-tokens-target` | 2¹⁹ | Tokens per optimizer step (sets gradient accumulation) |
 | `--n-iters` | 19050 | Optimizer steps (≈ 10B tokens) |
-| `--warmup-iters` / `--last-decay-iter` | 200 / 17150 | End of warmup / end of cosine decay |
+| `--warmup-iters` / `--last-decay-iter` | 200 / `--n-iters` | End of warmup / end of cosine decay (the LR stays at 0.1× after it) |
 | `--init-from` | — | Start a new run from this checkpoint's weights and optimizer state |
 | `--anneal-lr-mult` / `--anneal-shape` | — / linear | No warmup; the LR multiplier starts at this value and decays to `--anneal-final-mult` (linear, 1-sqrt) or stays (constant) |
 | `--anneal-final-mult` | 0 | LR multiplier the decay reaches at the last step |
@@ -473,7 +473,7 @@ Training logs the total loss and its parts (`lm_loss`, `mtp_loss`, `router_loss`
 - [x] StarCoderBase tokenizer with custom special tokens
 - [x] 100B-token dataset (FineWeb-Edu, RedPajama-GitHub, Cosmopedia, OpenWebMath) in sharded `IterableDataset` form
 - [x] Muon (hidden matrices) + AdamW (everything else) in one optimizer
-- [x] Warmup → cosine decay → constant learning-rate schedule
+- [x] Warmup → cosine decay learning-rate schedule
 - [x] Weight initialization, RoPE, KV cache, RMSNorm
 - [x] SwiGLU and squared-ReLU feed-forward layers
 - [x] HellaSwag evaluation
