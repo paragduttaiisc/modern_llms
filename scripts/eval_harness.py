@@ -98,7 +98,10 @@ def log_to_wandb(results: Any, args: argparse.Namespace) -> None:
     import wandb
 
     path = f"{args.wandb_entity}/{args.wandb_project}"
-    runs = wandb.Api().runs(path, filters={"display_name": args.wandb_run_name})
+    # Newest first: a run restarted after a crash gets a new run with the
+    # same name, and the latest one holds the end of training
+    runs = wandb.Api().runs(path, filters={"display_name": args.wandb_run_name},
+                            order="-created_at")
     run_id = runs[0].id if len(runs) else None
     run = wandb.init(entity=args.wandb_entity, project=args.wandb_project,
                      name=args.wandb_run_name, id=run_id, resume="allow")
