@@ -347,7 +347,7 @@
     },
     {
       "id": 49171,
-      "content": "<|im_end|><|vision_start|>",
+      "content": "<|im_end|>",
       "single_word": false,
       "lstrip": false,
       "rstrip": false,
@@ -437,7 +437,7 @@
     },
     {
       "id": 49181,
-      "content": "<|reserved_token_0|>",
+      "content": "<|vision_start|>",
       "single_word": false,
       "lstrip": false,
       "rstrip": false,

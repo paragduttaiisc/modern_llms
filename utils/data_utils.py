@@ -7,7 +7,7 @@ serves the tokenized HellaSwag benchmark for the zero-shot accuracy eval in
 `LLMTrainer.evaluate_hellaswag`.
 """
 import json
-from typing import Any, cast
+from typing import cast
 
 import numpy as np
 import torch
@@ -38,12 +38,19 @@ def get_tokenizer(tokenizer_path: str = "tokenizer") -> PreTrainedTokenizer:
             "<|jupyter_text|>", "<|jupyter_code|>", "<|jupyter_output|>",
             "<|empty_output|>", "<|commit_before|>", "<|commit_msg|>",
             "<|commit_after|>", "<|reponame|>", "<|im_start|>", "<|im_end|>",
-            "<|vision_start|>", "<|vision_end|>", "<|image_pad|>",
+            "<|vision_end|>", "<|image_pad|>",
             "<|video_pad|>", "<|tool_start|>", "<|tool_end|>",
             "<|tool_response_start|>", "<|tool_response_end|>",
-            "<|action_start|>", "<|action_end|>"]
+            "<|action_start|>", "<|action_end|>",
+            # Out of order on purpose: the original saved tokenizer had a
+            # missing comma that merged "<|im_end|>" and "<|vision_start|>"
+            # into one token (id 49171). It was fixed by renaming in place
+            # (49171 -> <|im_end|>, <|reserved_token_0|> (49181) ->
+            # <|vision_start|>), so every id, and every shard and
+            # checkpoint, stayed valid. This list rebuilds that layout.
+            "<|vision_start|>"]
         SPL_TOKS.extend([
-            f"<|reserved_token_{i}|>" for i in range(64 - len(SPL_TOKS))])
+            f"<|reserved_token_{i}|>" for i in range(1, 65 - len(SPL_TOKS))])
         tokenizer.add_special_tokens({"additional_special_tokens": SPL_TOKS})
         tokenizer.save_pretrained(tokenizer_path)
     return tokenizer
