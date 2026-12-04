@@ -182,6 +182,7 @@ def main(args: argparse.Namespace):
         kd_weight=args.matryoshka_kd_weight,
         kd_position_frac=args.matryoshka_kd_position_frac,
         rope_fp32_positions=not args.legacy_rope_positions,
+        rope_theta=args.rope_theta,
         qk_norm=not args.no_qk_norm,
     ))
     if model.config.draft_vocab_size > 0:
@@ -216,9 +217,20 @@ def main(args: argparse.Namespace):
         # rank loads the full state dict before FSDP shards it. The
         # optimizer state is loaded by LLMTrainer once training begins.
         state = load_file(os.path.join(init_from, "model.safetensors"))
+        # The RoPE frequencies are saved with the weights. With a new
+        # --rope-theta (context extension), keep the freshly built ones.
+        saved_theta = getattr(ModelConfig.from_pretrained(init_from),
+                              "rope_theta", 10000.0)
+        if saved_theta != model.config.rope_theta:
+            state.pop("rotary_emb.freqs", None)
+            if accelerator.is_main_process:
+                print(f"RoPE theta {saved_theta:g} -> "
+                      f"{model.config.rope_theta:g}: not loading the "
+                      "checkpoint's rotary frequencies")
         missing, unexpected = model.load_state_dict(state, strict=False)
         # The tied lm_head.weight may be saved (FSDP) or not (HF).
-        missing = [k for k in missing if k != "lm_head.weight"]
+        missing = [k for k in missing
+                   if k not in ("lm_head.weight", "rotary_emb.freqs")]
         if missing or unexpected:
             raise ValueError(f"{init_from} does not match the model built "
                              f"from the CLI flags: missing {missing}, "
@@ -331,6 +343,7 @@ if __name__ == "__main__":
     parser.add_argument("--n-heads", type=int, default=12)
     parser.add_argument("--attn-head-size", type=int, default=64)
     parser.add_argument("--rope-size", type=int, default=16)
+    parser.add_argument("--rope-theta", type=float, default=10000.0, help="RoPE base frequency; raise it with --block-size to extend the context of an --init-from checkpoint (e.g. 100000 for 2048 -> 8192)")
     parser.add_argument("--no-qk-norm", action="store_true", help="Leave out the per-head query/key RMSNorm (QK-norm), as runs before it was added did")
     parser.add_argument("--legacy-rope-positions", action="store_true", help="Compute RoPE positions in the activations' dtype, as runs before the fp32 fix did (bf16 rounds positions above 256)")
     parser.add_argument("--embed-size", type=int, default=768)

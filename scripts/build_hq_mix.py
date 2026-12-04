@@ -28,6 +28,17 @@ Stages (each can be rerun; finished work is skipped):
 
 Gated datasets need HF_TOKEN in the environment (none of the defaults are
 gated).
+
+Other builders (`scripts/build_long_mix.py`) reuse these stages with their
+own source lists. Extra source keys they use:
+  - "local": a local directory of files instead of a Hub repo ("repo" and
+    "prefix" are then ignored).
+  - "min_tokens": drop documents shorter than this (EOS included), so the
+    quota counts only documents that are kept.
+  - "batch": documents read per batch (default 1024); smaller for very
+    long documents such as books, which bounds a worker's memory.
+  - "tok_dir": at the mix stage, take documents from another build's
+    `tok/<name>` (already tokenized) instead of this build's.
 """
 import argparse
 import gzip
@@ -207,14 +218,19 @@ def _process_file(job):
     if (stem.with_suffix(".len.npy")).exists():
         return json.loads(stem.with_suffix(".json").read_text())
     t0 = time.time()
-    local = hf_hub_download(src["repo"], path, repo_type="dataset",
-                            local_dir=str(Path(out) / "raw" / src["name"]))
+    if src.get("local"):
+        local = path
+    else:
+        local = hf_hub_download(src["repo"], path, repo_type="dataset",
+                                local_dir=str(Path(out) / "raw" / src["name"]))
     t_dl = time.time() - t0
     chunks, lens = [], []
     st: dict[str, Any] = {"source": src["name"], "file": path, "chunk": chunk, "idx": idx, "docs_seen": 0,
               "docs_filtered": 0, "docs_contaminated": 0, "docs_empty": 0,
-              "docs_kept": 0, "tokens": 0}
-    for texts, keep in _iter_docs(local, src, chunk, n_chunks):
+              "docs_short": 0, "docs_kept": 0, "tokens": 0}
+    min_tokens = src.get("min_tokens", 0)
+    for texts, keep in _iter_docs(local, src, chunk, n_chunks,
+                                  batch=src.get("batch", 1024)):
         if max_docs and st["docs_seen"] >= max_docs:
             break
         st["docs_seen"] += len(texts)
@@ -239,6 +255,9 @@ def _process_file(job):
         for enc in tok.encode_batch(kept, add_special_tokens=False):
             ids = enc.ids
             ids.append(EOS_ID)
+            if len(ids) < min_tokens:
+                st["docs_short"] += 1
+                continue
             chunks.append(np.asarray(ids, dtype=np.uint16))
             lens.append(len(ids))
     st["docs_kept"] = len(lens)
@@ -258,22 +277,31 @@ def _process_file(job):
 def _list_files(src: dict, seed: int) -> list[tuple[str, int, int]]:
     """(path, chunk, n_chunks) jobs for a source, in a seeded random order."""
     from huggingface_hub import HfApi
-    files = sorted(
-        f.path for f in HfApi().list_repo_tree(
-            src["repo"], repo_type="dataset", recursive=True,
-            path_in_repo=src["prefix"].rstrip("/"))
-        if hasattr(f, "size") and f.path.startswith(src["prefix"])
-        and f.path.endswith((".parquet", ".jsonl", ".jsonl.gz", ".json.gz")))
+    exts = (".parquet", ".jsonl", ".jsonl.gz", ".json.gz")
+    if src.get("local"):
+        files = sorted(str(p) for p in Path(src["local"]).iterdir()
+                       if p.name.endswith(exts))
+    else:
+        files = sorted(
+            f.path for f in HfApi().list_repo_tree(
+                src["repo"], repo_type="dataset", recursive=True,
+                # The listing needs a directory; the prefix may also cover
+                # part of a file name (e.g. "data/train-").
+                path_in_repo=src["prefix"].rsplit("/", 1)[0])
+            if hasattr(f, "size") and f.path.startswith(src["prefix"])
+            and f.path.endswith(exts))
     k = src.get("split", 1)
     jobs = [(f, c, k) for f in files for c in range(k)]
     random.Random(f"{seed}:{src['name']}").shuffle(jobs)
     return jobs
 
 
-def cmd_tokenize(args):
+def cmd_tokenize(args, all_sources=None):
     out = Path(args.out)
     scale = args.scale
-    sources = [s for s in SOURCES if not args.only or s["name"] in args.only]
+    sources = [s for s in (all_sources or SOURCES)
+               if not args.only or s["name"] in args.only
+               if not s.get("tok_dir")]
     files = {s["name"]: _list_files(s, args.seed) for s in sources}
     for s in sources:
         print(f"{s['name']}: {len(files[s['name']])} files, "
@@ -292,6 +320,7 @@ def _schedule(args, sources, files, out, scale, log):
     n_done = {s["name"]: 0 for s in sources}     # files finished
     nxt = {s["name"]: 0 for s in sources}        # next file index
     inflight: dict[str, list] = {s["name"]: [] for s in sources}
+    quota = {s["name"]: s["quota"] * scale for s in sources}
 
     def est_per_file(name):
         return done[name] / n_done[name] if n_done[name] else None
@@ -343,7 +372,7 @@ def _schedule(args, sources, files, out, scale, log):
                           f"(kept {st['docs_kept']}/{st['docs_seen']}, "
                           f"contam {st['docs_contaminated']}) "
                           f"{done[name] / 1e9:.3f}/"
-                          f"{s_quota(name, scale) / 1e9:.3f}B "
+                          f"{quota[name] / 1e9:.3f}B "
                           f"dl {st['sec_download']}s tot {st['sec_total']}s",
                           flush=True)
     for s in sources:
@@ -353,22 +382,20 @@ def _schedule(args, sources, files, out, scale, log):
               f"files{flag}")
 
 
-def s_quota(name, scale):
-    return next(s["quota"] for s in SOURCES if s["name"] == name) * scale
-
-
 # ---------------------------------------------------------------- mix
 
-def cmd_mix(args):
+def cmd_mix(args, all_sources=None):
     out = Path(args.out)
     sdir = out / "shards"
     sdir.mkdir(exist_ok=True)
-    sources = [s for s in SOURCES if not args.only or s["name"] in args.only]
+    sources = [s for s in (all_sources or SOURCES)
+               if not args.only or s["name"] in args.only]
     mmaps, doc_file, doc_off, doc_len, doc_src = [], [], [], [], []
     per_source = {}
     for si, s in enumerate(sources):
         quota = s["quota"] * args.scale
-        tdir = out / "tok" / s["name"]
+        tdir = Path(s["tok_dir"]) if s.get("tok_dir") else out / "tok" / s["name"]
+        min_tokens = s.get("min_tokens", 0)
         stems = sorted(p.name[:-len(".len.npy")]
                        for p in tdir.glob("*.len.npy"))
         taken = 0
@@ -379,6 +406,11 @@ def cmd_mix(args):
             if not len(lens):
                 continue
             offs = np.concatenate([[0], np.cumsum(lens)[:-1]])
+            if min_tokens:  # documents from a build without this filter
+                keep = lens >= min_tokens
+                offs, lens = offs[keep], lens[keep]
+                if not len(lens):
+                    continue
             # Whole documents until the quota is reached.
             room = quota - taken
             k = int(np.searchsorted(np.cumsum(lens), room, side="left")) + 1

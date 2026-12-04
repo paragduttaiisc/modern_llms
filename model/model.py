@@ -103,7 +103,8 @@ class Model(PreTrainedModel, GenerationMixin):
         self.tok_emb_table = nn.Embedding(
             config.vocab_size, config.embedding_size)
         self.emb_drop = nn.Dropout(config.dropout)
-        self.rotary_emb = RotaryEmbedding(dim=config.rope_size)
+        self.rotary_emb = RotaryEmbedding(
+            dim=config.rope_size, theta=getattr(config, "rope_theta", 10000.0))
         # Read by every attention layer (see attention.rope_fp32)
         self.rotary_emb.fp32_positions = getattr(  # pyright: ignore[reportAttributeAccessIssue, reportArgumentType]
             config, "rope_fp32_positions", False)

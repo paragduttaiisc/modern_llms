@@ -298,6 +298,14 @@ accelerate launch --num_processes=8 train.py --fsdp <the same model flags> \
 - **Example:** `run_hq.sh` continues the 100B-token MoE on a 10B-token mix with the LR decaying from 0.1× to 0.001× (`1-sqrt`), then evaluates MMLU on the result.
 - **Building the mix:** `scripts/build_hq_mix.py` downloads high-quality sources, decontaminates them against the benchmarks, tokenizes them, and writes 20M-token shards in which every shard mixes all sources.
 
+### Long-context extension
+
+A model pretrained at 2,048 tokens can be extended to a longer context by continuing training from its checkpoint with a larger `--block-size` and a larger RoPE base (`--rope-theta`, "adjusted base frequency"). A larger base slows every rotation, so positions past the trained length look like the distances the model already knows. `--init-from` then loads every weight except the old rotary frequencies, which are rebuilt for the new base.
+
+- **Data:** long-context training needs documents that are actually long. `scripts/build_long_mix.py` collects ~1B tokens of documents of at least 4,096 tokens: books (PG-19), arXiv papers, repository-level Python (a repo's files concatenated in path order) and the longest documents of the HQ mix. Mixing in ~40% ordinary short-document data protects short-context quality.
+- **Example:** `run_long.sh` extends the HQ-annealed MoE from 2,048 to 8,192 tokens with `--rope-theta=100000`, on ~1.5B tokens, with the LR decaying from 0.03× to 0.001×.
+- **Evaluation:** `scripts/long_context_eval.py` reports the loss in position buckets over held-out long documents (a model that uses its context keeps improving deeper into a document) and passkey retrieval at 1k–8k tokens.
+
 ### Multi-token prediction
 
 ```bash
@@ -346,6 +354,7 @@ Every size must give whole-number dimensions (768·f, 12·f heads, 128·f latent
 | `--n-heads` | 12 | Attention heads |
 | `--attn-head-size` | 64 | Per-head dimension |
 | `--rope-size` | 16 | RoPE part of each head |
+| `--rope-theta` | 10000 | RoPE base frequency; raise it with `--block-size` to extend an `--init-from` checkpoint's context |
 | `--no-qk-norm` | off | Leave out the per-head query/key RMSNorm (as runs before it was added) |
 | `--legacy-rope-positions` | off | Compute RoPE positions in the activations' dtype, as runs before the fp32 fix did (in bf16 this rounds positions above 256) |
 | `--kv-latent-size` | 128 | MLA latent size |

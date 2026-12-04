@@ -90,33 +90,42 @@ def main(args: argparse.Namespace) -> None:
 
 
 def log_to_wandb(results: Any, args: argparse.Namespace) -> None:
-    """Logs every group's accuracy to the WandB run named `wandb_run_name`.
-
-    Resumes the existing run with that name (e.g. the training run, after
-    it finished) so the numbers appear on its charts, or creates one.
-    """
-    import wandb
-
-    path = f"{args.wandb_entity}/{args.wandb_project}"
-    # Newest first: a run restarted after a crash gets a new run with the
-    # same name, and the latest one holds the end of training
-    runs = wandb.Api().runs(path, filters={"display_name": args.wandb_run_name},
-                            order="-created_at")
-    run_id = runs[0].id if len(runs) else None
-    run = wandb.init(entity=args.wandb_entity, project=args.wandb_project,
-                     name=args.wandb_run_name, id=run_id, resume="allow")
-    run.define_metric("*", step_metric="train/global_step", step_sync=True)
-    metrics: dict[str, float] = {"train/global_step": args.wandb_step}
+    """Logs every group's accuracy to the WandB run named `wandb_run_name`."""
+    metrics: dict[str, float] = {}
     for name, group in results.get("groups", {}).items():
         key = name.replace("::", "_").replace(" ", "_")
         for metric in ("acc", "acc_norm"):
             if f"{metric},none" in group:
                 metrics[f"eval/{key}_{metric}"] = group[f"{metric},none"]
-    run.log(metrics)
+    log_metrics_to_wandb(metrics, args.wandb_run_name, args.wandb_step,
+                         args.wandb_project, args.wandb_entity)
+
+
+def log_metrics_to_wandb(metrics: dict[str, float], run_name: str,
+                         step: int, project: str, entity: str) -> None:
+    """Logs `metrics` to the WandB run named `run_name` at `step`.
+
+    Resumes the existing run with that name (e.g. the training run, after
+    it finished) so the numbers appear on its charts, or creates one. All
+    metrics go in one row of one session: resuming a run twice in quick
+    succession can reuse the same internal step, and the second row then
+    overwrites the first.
+    """
+    import wandb
+
+    path = f"{entity}/{project}"
+    # Newest first: a run restarted after a crash gets a new run with the
+    # same name, and the latest one holds the end of training
+    runs = wandb.Api().runs(path, filters={"display_name": run_name},
+                            order="-created_at")
+    run_id = runs[0].id if len(runs) else None
+    run = wandb.init(entity=entity, project=project, name=run_name,
+                     id=run_id, resume="allow")
+    run.define_metric("*", step_metric="train/global_step", step_sync=True)
+    run.log({"train/global_step": step, **metrics})
     run.finish()
-    print(f"Logged {len(metrics) - 1} metrics to {path} run "
-          f"{args.wandb_run_name!r} ({'resumed' if run_id else 'new'}) "
-          f"at step {args.wandb_step}")
+    print(f"Logged {len(metrics)} metrics to {path} run {run_name!r} "
+          f"({'resumed' if run_id else 'new'}) at step {step}")
 
 
 if __name__ == "__main__":
