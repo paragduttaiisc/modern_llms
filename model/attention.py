@@ -6,13 +6,56 @@ import torch.nn.functional as F
 from rotary_embedding_torch import RotaryEmbedding, apply_rotary_emb
 from rotary_embedding_torch.rotary_embedding_torch import rotate_half
 from torch import nn
+from torch.nn.attention.flex_attention import (
+    BlockMask,
+    create_block_mask,
+    flex_attention,
+)
 from transformers.cache_utils import Cache
+
+# flex_attention is only fused (and only memory-efficient) when compiled;
+# eager it materializes the full score matrix. Compiled once here so the
+# eager model gets the fused kernel too; inside an already-compiled model
+# dynamo inlines it.
+_flex_attention = torch.compile(flex_attention, dynamic=False)
+
+
+def packed_attention_mask(
+        segment_ids: torch.Tensor, flex: bool) -> BlockMask | torch.Tensor:
+    """Attention mask for packed windows: query q may attend to key k iff
+    k <= q and both tokens belong to the same segment (conversation).
+
+    `segment_ids` [B, T] (int) numbers the segments within each window;
+    padding just needs an id of its own. Returns a flex-attention
+    `BlockMask` (built once per forward and shared by every layer; blocks
+    that are fully masked are skipped) when `flex`, else a boolean SDPA
+    mask [B, 1, T, T] (True = attend).
+    """
+    B, T = segment_ids.shape
+    if not flex:
+        causal = torch.ones(
+            T, T, dtype=torch.bool, device=segment_ids.device).tril()
+        same = segment_ids[:, :, None] == segment_ids[:, None, :]
+        return (causal & same)[:, None]
+
+    def mask_mod(b, h, q_idx, kv_idx):
+        return (q_idx >= kv_idx)\
+            & (segment_ids[b, q_idx] == segment_ids[b, kv_idx])
+
+    # _compile avoids materializing [B, T, T] intermediates in eager mode;
+    # inside a compiled model the call is traced as it is.
+    return create_block_mask(
+        mask_mod, B, None, T, T, device=segment_ids.device,
+        _compile=not torch.compiler.is_compiling())
 
 
 def rope_fp32(
         rotary_emb: RotaryEmbedding, t: torch.Tensor,
         positions: torch.Tensor) -> torch.Tensor:
     """Rotate `t` [..., T, rope_dim] for `positions` [T], in fp32.
+
+    `positions` may also be [B, T] (per-sequence positions, e.g. packed
+    conversations that each restart at 0) for `t` [B, heads, T, rope_dim].
 
     The same rotation as `rotate_queries_or_keys`, except that positions,
     angles and the rotation are all computed in fp32. The library builds
@@ -22,8 +65,10 @@ def rope_fp32(
     which only shifts each frequency slightly and keeps relative positions
     exact. Returns `t`'s dtype.
     """
-    angles = positions.float()[:, None] * rotary_emb.freqs.float()[None, :]
-    angles = angles.repeat_interleave(2, dim=-1)  # [T, rope_dim], pairs
+    angles = positions.float()[..., None] * rotary_emb.freqs.float()
+    angles = angles.repeat_interleave(2, dim=-1)  # [(B,) T, rope_dim], pairs
+    if angles.dim() == 3:  # [B, T, rope_dim] -> [B, 1, T, rope_dim]
+        angles = angles[:, None]
     x = t.float()
     return (x * angles.cos() + rotate_half(x) * angles.sin()).to(t.dtype)
 
@@ -126,6 +171,8 @@ class MultiHeadedLatentAttention(nn.Module):
             past_length: int = 0,
             layer_idx: int | None = None,
             frac: float = 1.0,
+            position_ids: torch.Tensor | None = None,
+            attn_mask: BlockMask | torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Causal self-attention over `x` [B, T, d], returns [B, T, d].
 
@@ -141,8 +188,20 @@ class MultiHeadedLatentAttention(nn.Module):
         first d' = x.shape[-1] dims, and only the first `frac` of the heads
         and of the KV latent are used. All weights are prefix slices of the
         full ones (rows are head-major), so every matmul stays a plain GEMM.
-        Head dim and RoPE dim are never nested."""
+        Head dim and RoPE dim are never nested.
+
+        Packed training windows (no cache): `position_ids` [B, T] are the
+        RoPE positions (each packed conversation restarts at 0) and
+        `attn_mask` (from `packed_attention_mask`) replaces the plain causal
+        mask, so conversations don't attend to each other. A `BlockMask`
+        runs flex attention, a boolean [B, 1, T, T] mask runs SDPA (needed
+        for attention dropout, which flex lacks)."""
         B, T, d = x.shape
+        packed = position_ids is not None or attn_mask is not None
+        if packed:
+            assert past_key_values is None,\
+                "position_ids / attn_mask are for training without a cache"
+            assert self.flash, "packed windows need F.scaled_dot_product_attention"
         n_heads = round(self.num_heads * frac)
         latent = round(self.kv_latent_dim * frac)
 
@@ -180,6 +239,9 @@ class MultiHeadedLatentAttention(nn.Module):
             # Python int.
             positions = cast(torch.Tensor, past_key_values.positions(T))  # pyright: ignore[reportAttributeAccessIssue, reportOptionalMemberAccess]
             assert self.flash, "the static cache needs F.scaled_dot_product_attention"
+        if position_ids is not None:
+            assert fp32, "position_ids need config.rope_fp32_positions"
+            positions = position_ids
         if fp32:
             pos = positions if positions is not None else past_length\
                 + torch.arange(T, device=q_rope.device)
@@ -223,7 +285,20 @@ class MultiHeadedLatentAttention(nn.Module):
         if self.q_norm is not None and self.k_norm is not None:
             q, k = self.q_norm(q), self.k_norm(k)
 
-        if self.flash:
+        if isinstance(attn_mask, BlockMask):
+            # Packed windows, flex attention (default scale 1/sqrt(head_dim)
+            # like SDPA). Under autocast the RMS-normalized q/k may be fp32
+            # while v is bf16; flex needs one dtype.
+            assert not (self.training and self.dropout.p > 0),\
+                "flex attention has no dropout; use a boolean mask"
+            out = cast(torch.Tensor, _flex_attention(
+                q.to(v.dtype), k.to(v.dtype), v, block_mask=attn_mask))
+        elif attn_mask is not None:
+            # Packed windows, SDPA with an explicit [B, 1, T, T] mask
+            out = F.scaled_dot_product_attention(
+                q, k, v, attn_mask=attn_mask,
+                dropout_p=self.dropout.p if self.training else 0.0)
+        elif self.flash:
             # SDPA's is_causal aligns the mask top-left, which is only right
             # when T == T_k. With a cache and T > 1 (e.g. verifying several
             # draft tokens) the mask must be aligned bottom-right instead.

@@ -3,6 +3,7 @@ import torch
 import torch.nn.functional as F
 from rotary_embedding_torch import RotaryEmbedding
 from torch import nn
+from torch.nn.attention.flex_attention import BlockMask
 from transformers.cache_utils import Cache
 
 from .attention import MultiHeadedLatentAttention as Attention
@@ -139,6 +140,8 @@ class Block(nn.Module):
             past_length: int | None = 0,
             layer_idx: int | None = None,
             frac: float = 1.0,
+            position_ids: torch.Tensor | None = None,
+            attn_mask: BlockMask | torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Run the block on x [B, T, C] (or [B, T, S, C] with mHC streams).
 
@@ -148,7 +151,10 @@ class Block(nn.Module):
         `MultiHeadedLatentAttention.forward`).
 
         `frac` < 1: Matryoshka sub-block on the first d' = x.shape[-1]
-        residual dims (heads / latent / FFN width scaled by `frac`)."""
+        residual dims (heads / latent / FFN width scaled by `frac`).
+
+        `position_ids` / `attn_mask`: packed training windows, passed to
+        the attention (see `MultiHeadedLatentAttention.forward`)."""
         if frac < 1.0 and self.attn_residual.mhc is not None:
             raise NotImplementedError("Matryoshka nesting with mHC streams")
         attn_input = self.attn_residual.collapse(x)
@@ -159,6 +165,8 @@ class Block(nn.Module):
             past_length,
             layer_idx,
             frac,
+            position_ids,
+            attn_mask,
         )
         x = self.attn_residual.expand(x, attn_output)
 

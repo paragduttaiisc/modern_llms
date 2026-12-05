@@ -1,18 +1,35 @@
 import copy
 import math
-from typing import cast
+from typing import NamedTuple, cast
 
 import torch
 import torch.nn.functional as F
 from rotary_embedding_torch import RotaryEmbedding
 from torch import nn
+from torch.nn.attention.flex_attention import BlockMask
 from torch.utils.checkpoint import checkpoint
 from transformers import GenerationMixin, PreTrainedModel
 from transformers.cache_utils import Cache
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
+from .attention import packed_attention_mask
 from .config import ModelConfig
 from .layer import Block, prefix_rms_norm
+
+
+class PackedWindow(NamedTuple):
+    """Several conversations packed into one training window (SFT).
+
+    position_ids: [B, T] RoPE positions; each conversation restarts at 0.
+    segment_ids: [B, T] conversation index within the window, or None (one
+        sequence per row, only the positions are given).
+    attn_mask: causal-and-same-segment mask built once from `segment_ids`
+        (`attention.packed_attention_mask`) and shared by every layer, or
+        None for a plain causal mask.
+    """
+    position_ids: torch.Tensor
+    segment_ids: torch.Tensor | None
+    attn_mask: BlockMask | torch.Tensor | None
 
 
 class Model(PreTrainedModel, GenerationMixin):
@@ -104,7 +121,7 @@ class Model(PreTrainedModel, GenerationMixin):
             config.vocab_size, config.embedding_size)
         self.emb_drop = nn.Dropout(config.dropout)
         self.rotary_emb = RotaryEmbedding(
-            dim=config.rope_size, theta=getattr(config, "rope_theta", 10000.0))
+            dim=config.rope_size, theta=getattr(config, "rope_theta", 10000.0))  # pyright: ignore[reportArgumentType]
         # Read by every attention layer (see attention.rope_fp32)
         self.rotary_emb.fp32_positions = getattr(  # pyright: ignore[reportAttributeAccessIssue, reportArgumentType]
             config, "rope_fp32_positions", False)
@@ -337,6 +354,7 @@ class Model(PreTrainedModel, GenerationMixin):
         past_key_values: Cache | None,
         past_length: int,
         frac: float,
+        packed: PackedWindow | None = None,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         """Run the trunk blocks in order.
 
@@ -348,8 +366,13 @@ class Model(PreTrainedModel, GenerationMixin):
         With `block_checkpoint`, each block is recomputed in backward instead
         of storing its activations (less memory, about one extra forward).
         This is only done in training with grad enabled and no KV cache.
+
+        `packed` (training only, no cache) gives every block the RoPE
+        positions and attention mask of a packed window.
         """
         aux_losses = []
+        position_ids, attn_mask = (packed.position_ids, packed.attn_mask)\
+            if packed is not None else (None, None)
         recompute = getattr(self.config, "block_checkpoint", False)\
             and self.training and torch.is_grad_enabled()\
             and past_key_values is None
@@ -358,6 +381,7 @@ class Model(PreTrainedModel, GenerationMixin):
                 x, router_loss = checkpoint(
                     layer, x, self.rotary_emb, past_key_values=None,
                     past_length=past_length, layer_idx=i, frac=frac,
+                    position_ids=position_ids, attn_mask=attn_mask,
                     use_reentrant=False)
             else:
                 x, router_loss = layer(
@@ -367,6 +391,8 @@ class Model(PreTrainedModel, GenerationMixin):
                     past_length=past_length,
                     layer_idx=i,
                     frac=frac,
+                    position_ids=position_ids,
+                    attn_mask=attn_mask,
                 )
             if router_loss is not None:
                 aux_losses.append(router_loss)
@@ -379,6 +405,7 @@ class Model(PreTrainedModel, GenerationMixin):
         past_key_values: Cache | None,
         past_length: int,
         frac: float,
+        packed: PackedWindow | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Trunk output -> normalized hidden state [B, T, C] for one head.
 
@@ -397,6 +424,8 @@ class Model(PreTrainedModel, GenerationMixin):
             past_length=past_length,
             layer_idx=len(self.layers) + head_idx,
             frac=frac,
+            position_ids=packed.position_ids if packed is not None else None,
+            attn_mask=packed.attn_mask if packed is not None else None,
         )
         norm = cast(nn.RMSNorm, self.mtp_norms[head_idx])
         return prefix_rms_norm(norm, self._collapse_streams(y)), router_loss
@@ -410,6 +439,7 @@ class Model(PreTrainedModel, GenerationMixin):
         frac: float,
         kd_positions: torch.Tensor | None = None,
         teacher: torch.Tensor | None = None,
+        packed: PackedWindow | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor,
                torch.Tensor, torch.Tensor | None]:
         """Summed CE of one head, its MoE aux loss (0 if dense), the number
@@ -430,15 +460,19 @@ class Model(PreTrainedModel, GenerationMixin):
         With `teacher` (the full model's head-0 hidden states [B*T, C]) and
         `kd_positions`, the KL term of `_kd_sum` is computed here as well,
         so it shares the checkpointed recompute.
+
+        `packed`: packed training window (see `PackedWindow`); targets that
+        cross into another conversation must already be -100.
         """
-        h, router_loss = self._run_head(head_idx, x, None, 0, frac)
+        h, router_loss = self._run_head(head_idx, x, None, 0, frac, packed)
         h = h.reshape(-1, h.shape[-1])
         T = targets.shape[-1]
         targets = targets.reshape(-1)
         captured = h if self._capture_teacher and head_idx == 0 else None
         if teacher is not None and kd_positions is not None:
             kd_sum, kd_count = self._kd_sum(
-                head_idx, h, teacher, kd_positions, T)
+                head_idx, h, teacher, kd_positions, T,
+                packed.segment_ids if packed is not None else None)
         else:
             kd_sum = kd_count = torch.zeros((), device=h.device)
         if positions is not None:
@@ -469,6 +503,7 @@ class Model(PreTrainedModel, GenerationMixin):
         teacher: torch.Tensor,
         kd_positions: torch.Tensor,
         T: int,
+        segment_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Summed KL(teacher || student) of head `head_idx`, and its count.
 
@@ -479,10 +514,15 @@ class Model(PreTrainedModel, GenerationMixin):
         distribution is the target. Heads with a draft vocab are compared
         over the draft vocab only (both distributions renormalized over it).
         `kd_positions` are flattened B*T indices; those whose target
-        position t + i falls past the window are not counted.
+        position t + i falls past the window are not counted, nor (with
+        `segment_ids` [B, T] of a packed window) those whose t + i lies in
+        another conversation.
         """
         valid = (kd_positions % T) + head_idx < T
         target_pos = torch.where(valid, kd_positions + head_idx, kd_positions)
+        if segment_ids is not None:
+            seg = segment_ids.reshape(-1)
+            valid = valid & (seg[kd_positions] == seg[target_pos])
         student = self._head_logits(head_idx, h[kd_positions]).float()
         with torch.no_grad():
             target = self._head_logits(head_idx, teacher[target_pos]).float()
@@ -498,6 +538,7 @@ class Model(PreTrainedModel, GenerationMixin):
         aux_losses: list[torch.Tensor],
         num_items_in_batch: int | None,
         frac: float,
+        packed: PackedWindow | None = None,
     ) -> torch.Tensor:
         """Training loss with every MTP head, from trunk output `x`.
 
@@ -511,8 +552,12 @@ class Model(PreTrainedModel, GenerationMixin):
 
         Side effects: sets `last_mtp_losses` ([n] per-head per-token means),
         `last_lm_loss` (head 0's) and `last_router_loss` for logging.
+
+        With a packed window, head i's target at t is dropped when position
+        t + i belongs to another conversation than t.
         """
         B, T = labels.shape
+        seg = packed.segment_ids if packed is not None else None
         n_valid_0 = (labels != -100).sum().clamp_min(1)
         pos_frac = self.config.mtp_position_frac
         n_sampled = max(1, round(pos_frac * B * T))
@@ -532,6 +577,13 @@ class Model(PreTrainedModel, GenerationMixin):
             # end where the target lies past this window.
             targets = labels if i == 0 else torch.cat(
                 [labels[:, i:], labels.new_full((B, i), -100)], dim=1)
+            if i > 0 and seg is not None:
+                # labels[:, t + i] is only a target for t's conversation if
+                # t + i is in it (the dataset already masks the last token
+                # of each conversation, whose label is the next one's).
+                same = torch.cat([seg[:, i:] == seg[:, :-i],
+                                  seg.new_zeros((B, i), dtype=torch.bool)], 1)
+                targets = targets.masked_fill(~same, -100)
             # Extra heads: fixed-size random subset of positions (fixed size
             # keeps shapes static for torch.compile). Drawn outside the
             # checkpointed function so the recompute sees the same subset.
@@ -541,11 +593,11 @@ class Model(PreTrainedModel, GenerationMixin):
                 ce, router_loss, n_valid, kd_sum, kd_count, captured =\
                     checkpoint(
                         self._head_loss, i, x, targets, positions, frac,
-                        kd_positions, teacher, use_reentrant=False)
+                        kd_positions, teacher, packed, use_reentrant=False)
             else:
                 ce, router_loss, n_valid, kd_sum, kd_count, captured =\
                     self._head_loss(i, x, targets, positions, frac,
-                                    kd_positions, teacher)
+                                    kd_positions, teacher, packed)
             if captured is not None:
                 self._kd_teacher = captured.detach()
             if teacher is not None:
@@ -599,6 +651,8 @@ class Model(PreTrainedModel, GenerationMixin):
         use_cache: bool | None = None,
         return_per_sample_loss: bool = False,
         matryoshka_frac: float | None = None,
+        position_ids: torch.Tensor | None = None,
+        segment_ids: torch.Tensor | None = None,
         **kwargs,
     ) -> CausalLMOutputWithPast:
         """Standard HF forward.
@@ -627,7 +681,19 @@ class Model(PreTrainedModel, GenerationMixin):
             return_per_sample_loss: return a [B] loss (mean over each
                 sequence's tokens) instead of a scalar; used by HellaSwag to
                 score candidate endings.
+            position_ids: [B, T] RoPE positions of a packed SFT window
+                (each conversation restarts at 0). Training/eval only: not
+                allowed with a KV cache. Needs `rope_fp32_positions`.
+            segment_ids: [B, T] int conversation index within the window
+                (padding gets an id of its own); needs `position_ids`.
+                Attention is then causal AND within the same segment, so
+                packed conversations don't see each other. The mask is
+                built once per forward: a flex-attention `BlockMask`, or a
+                dense boolean SDPA mask when training with dropout > 0
+                (flex has no dropout).
         """
+        packed = self._packed_window(
+            position_ids, segment_ids, past_key_values)
         if (
             len(self.train_fracs) > 0
             and matryoshka_frac is None
@@ -636,11 +702,36 @@ class Model(PreTrainedModel, GenerationMixin):
             and not return_per_sample_loss
         ):
             return self._all_sizes_training_forward(
-                input_ids, attention_mask, labels, num_items_in_batch)
+                input_ids, attention_mask, labels, num_items_in_batch, packed)
         frac = self.active_frac if matryoshka_frac is None else matryoshka_frac
         return self._forward(input_ids, attention_mask, labels,
                              num_items_in_batch, past_key_values, use_cache,
-                             return_per_sample_loss, frac)
+                             return_per_sample_loss, frac, packed)
+
+    def _packed_window(
+        self,
+        position_ids: torch.Tensor | None,
+        segment_ids: torch.Tensor | None,
+        past_key_values: Cache | None,
+    ) -> PackedWindow | None:
+        """Validate the packed-window arguments of `forward` and build the
+        attention mask once (shared by every layer and Matryoshka size).
+        None when neither is given (the ordinary path, unchanged)."""
+        if position_ids is None and segment_ids is None:
+            return None
+        if position_ids is None:
+            raise ValueError("segment_ids needs position_ids")
+        if past_key_values is not None:
+            raise ValueError(
+                "position_ids / segment_ids are for packed training windows "
+                "and can't be used with a KV cache")
+        if not getattr(self.config, "rope_fp32_positions", False):
+            raise ValueError("position_ids need rope_fp32_positions=True")
+        attn_mask = None
+        if segment_ids is not None:
+            flex = not (self.training and self.config.dropout > 0)
+            attn_mask = packed_attention_mask(segment_ids, flex)
+        return PackedWindow(position_ids, segment_ids, attn_mask)
 
     def _forward(
         self,
@@ -652,6 +743,7 @@ class Model(PreTrainedModel, GenerationMixin):
         use_cache: bool | None,
         return_per_sample_loss: bool,
         frac: float,
+        packed: PackedWindow | None = None,
     ) -> CausalLMOutputWithPast:
         """forward() at width `frac`. Not `self.forward`: Accelerate wraps
         that in autocast, and re-entering the wrapper per size inside one
@@ -676,7 +768,7 @@ class Model(PreTrainedModel, GenerationMixin):
         # Number of already-cached tokens = position of the first new token.
         past_length = past_key_values.get_seq_length()\
             if past_key_values is not None else 0
-        x, aux_losses = self._run_trunk(x, cache, past_length, frac)
+        x, aux_losses = self._run_trunk(x, cache, past_length, frac, packed)
 
         if (
             labels is not None
@@ -685,10 +777,11 @@ class Model(PreTrainedModel, GenerationMixin):
             and not return_per_sample_loss
         ):
             loss = self._mtp_training_loss(
-                x, labels, aux_losses, num_items_in_batch, frac)
+                x, labels, aux_losses, num_items_in_batch, frac, packed)
             return CausalLMOutputWithPast(loss=loss)  # pyright: ignore[reportArgumentType]
 
-        h, router_loss = self._run_head(0, x, cache, past_length, frac)
+        h, router_loss = self._run_head(
+            0, x, cache, past_length, frac, packed)
         if router_loss is not None:
             aux_losses.append(router_loss)
         # Mean (not sum) over MoE blocks, so router_loss_coef does not depend
@@ -738,6 +831,7 @@ class Model(PreTrainedModel, GenerationMixin):
                         B * T, device=labels.device)[:n_kd]
                     kd_sum, kd_count = checkpoint(
                         self._kd_sum, 0, h_flat, teacher, kd_positions, T,
+                        packed.segment_ids if packed is not None else None,
                         use_reentrant=False)
                     loss = loss + self._kd_term(
                         kd_sum / kd_count.clamp_min(1),
@@ -780,6 +874,7 @@ class Model(PreTrainedModel, GenerationMixin):
         attention_mask: torch.Tensor | None,
         labels: torch.Tensor,
         num_items_in_batch: int | None,
+        packed: PackedWindow | None = None,
     ) -> CausalLMOutputWithPast:
         """Sum of every `train_fracs` width's training loss on one batch.
 
@@ -807,7 +902,7 @@ class Model(PreTrainedModel, GenerationMixin):
                 # Always set: a training forward with labels returns a loss.
                 loss = cast(torch.Tensor, self._forward(
                     input_ids, attention_mask, labels, num_items_in_batch,
-                    None, False, False, frac).loss)
+                    None, False, False, frac, packed).loss)
                 self._capture_teacher = False
                 total = loss if total is None else total + loss
                 mtp = self.last_mtp_losses if self.n_future_tokens > 1\
