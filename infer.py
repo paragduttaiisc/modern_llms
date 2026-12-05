@@ -12,6 +12,11 @@ Two modes, plus an option that applies to both:
   Greedy verification makes both produce the same tokens (up to
   floating-point ties); the report shows how many tokens each forward pass
   yields and the speedup.
+* `--chat` (SFT checkpoints): render the prompt in the chat format
+  (utils/chat.py), generate until `<|im_end|>`, and print the reasoning,
+  answer and parsed tool calls. `--think` switches to reasoning mode,
+  `--tools tools.json` offers tools, `--interactive` keeps a multi-turn
+  conversation going (tool results are typed in when the model calls one).
 * `--matryoshka-frac=f` (Matryoshka checkpoints only): extract the nested
   model of width f first, then run either mode on it.
 
@@ -22,8 +27,13 @@ Two modes, plus an option that applies to both:
     # MTP checkpoints: greedy vs. self-speculative decoding
     python infer.py --save-dir=outputs/checkpoint-xxx --prompt "Hello" \
         --speculative --max-new-tokens=256
+
+    # SFT checkpoints: chat (add --think, --tools=tools.json, --interactive)
+    python infer.py --save-dir=models/<SFTRun>/checkpoint-xxx --chat \
+        --prompt "What is 17 * 23?" --think
 """
 import argparse
+import json
 import time
 
 import torch
@@ -37,12 +47,66 @@ from transformers import (
 
 from model import Model, ModelConfig
 from utils import get_tokenizer
+from utils.chat import STOP_TOKENS, parse_assistant, render
 from utils.fast_decode import (
     DecodeEngine,
     graph_greedy_decode,
     graph_speculative_decode,
 )
 from utils.spec_decode import greedy_decode, speculative_decode
+
+
+@torch.no_grad()
+def run_chat(model, tokenizer, args: argparse.Namespace):
+    """Chat in the SFT format: one turn, or a loop with --interactive."""
+    tools = None
+    if args.tools:
+        with open(args.tools) as f:
+            tools = json.load(f)
+    messages = [{"role": "system", "content": args.system}] \
+        if args.system else []
+    stop = [tokenizer.convert_tokens_to_ids(t) for t in STOP_TOKENS]
+    user = args.prompt
+    while True:
+        if user is not None:
+            messages.append({"role": "user", "content": user})
+        ids, _ = render(tokenizer, messages, tools, args.think,
+                        add_generation_prompt=True)
+        x = torch.tensor([ids], device=args.device)
+        sample = args.temperature > 0
+        t0 = time.perf_counter()
+        out = model.generate(
+            x, max_new_tokens=args.max_new_tokens, eos_token_id=stop,
+            pad_token_id=stop[-1], do_sample=sample, use_cache=True,
+            temperature=args.temperature if sample else None,
+            top_p=args.top_p if sample else None)
+        new = out[0, x.shape[1]:].tolist()
+        dt = time.perf_counter() - t0
+        text = tokenizer.decode(new, skip_special_tokens=False)
+        if not args.think:
+            # The generation prompt prefilled the empty think block
+            text = "<think>\n\n</think>\n\n" + text
+        turn = parse_assistant(text)
+        if turn["reasoning_content"]:
+            print(f"[reasoning]\n{turn['reasoning_content']}\n")
+        if turn["content"]:
+            print(f"[assistant]\n{turn['content']}")
+        for c in turn["tool_calls"]:
+            print(f"[tool call] {json.dumps(c, ensure_ascii=False)}")
+        print(f"({len(new)} tokens, {len(new) / dt:.1f} tok/s)")
+        messages.append({"role": "assistant", **turn})
+        if not args.interactive:
+            return
+        if turn["tool_calls"]:
+            for c in turn["tool_calls"]:
+                result = input(f"result of {c.get('name', '?')}> ")
+                messages.append({"role": "tool", "content": result})
+            user = None
+            continue
+        try:
+            user = input("\nuser> ")
+        except EOFError:
+            return
 
 
 def _timed(fn, device: str):
@@ -158,9 +222,15 @@ def main(args: argparse.Namespace):
         model = model.extract_matryoshka(args.matryoshka_frac)
         print(f"Extracted Matryoshka size {args.matryoshka_frac:g}: "
               f"{sum(p.numel() for p in model.parameters()) / 1e6:.1f}M params")
+    if args.chat and args.device.startswith("cuda"):
+        # the MoE grouped_mm needs bf16
+        model = model.to(torch.bfloat16)  # pyright: ignore[reportArgumentType]
     model = model.to(args.device)
     model.eval()
     tokenizer = get_tokenizer()
+    if args.chat:
+        run_chat(model, tokenizer, args)
+        return
     if args.speculative:
         run_speculative(model, tokenizer, args, draft)
         return
@@ -237,6 +307,12 @@ if __name__ == "__main__":
     parser.add_argument("--num-return-sequences", type=int, default=3)
     parser.add_argument("--speculative", action="store_true", help="Benchmark greedy vs. MTP self-speculative decoding (needs an MTP checkpoint)")
     parser.add_argument("--ignore-eos", action="store_true", help="Keep generating past EOS (for fixed-length benchmarks)")
+    parser.add_argument("--chat", action="store_true", help="Chat format of SFT checkpoints: --prompt is the user message; stops at <|im_end|>")
+    parser.add_argument("--think", action="store_true", help="With --chat: reasoning mode (the model writes a <think> block first)")
+    parser.add_argument("--system", type=str, default=None, help="With --chat: system prompt")
+    parser.add_argument("--tools", type=str, default=None, help="With --chat: JSON file with a list of tool schemas to offer")
+    parser.add_argument("--interactive", action="store_true", help="With --chat: keep chatting (and type in tool results)")
+    parser.add_argument("--top-p", type=float, default=0.95, help="With --chat and --temperature > 0")
     parser.add_argument("--matryoshka-frac", type=float, default=1.0, help="Run a smaller nested size (extracted from a Matryoshka checkpoint)")
     parser.add_argument("--draft-frac", type=float, default=0.0, help="With --speculative: draft with this nested Matryoshka size's MTP heads and verify with the full model (0 = self-speculation)")
     parser.add_argument("--cuda-graphs", action="store_true", help="With --speculative: decode with a static cache and CUDA graphs (dense models; much less launch overhead)")

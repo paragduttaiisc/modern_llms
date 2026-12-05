@@ -1,6 +1,7 @@
 """Training-side utilities: data loading, the trainer, and small helpers.
 
-- `data_utils`: the tokenizer, the sharded pretraining `TokenDataset`, and
+- `data_utils`: the tokenizer, the sharded pretraining `TokenDataset`, the
+  packed SFT `SFTDataset`, and
   the HellaSwag evaluation dataset.
 - `train_utils`: `LLMTrainer`, a HuggingFace `Trainer` subclass with the
   Muon/AdamW optimizer, the LR schedule, Matryoshka sampling, HellaSwag eval
@@ -11,6 +12,7 @@
 """
 from .data_utils import (
     HellaswagDataset,
+    SFTDataset,
     TokenDataset,
     get_tokenizer,
     hellaswag_collate_fn,
@@ -21,6 +23,7 @@ from .train_utils import LLMTrainer
 __all__ = [
     "HellaswagDataset",
     "LLMTrainer",
+    "SFTDataset",
     "TokenDataset",
     "get_tokenizer",
     "hellaswag_collate_fn",

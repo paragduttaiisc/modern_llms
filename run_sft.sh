@@ -33,7 +33,7 @@ mkdir -p logs
 MODEL_FLAGS="--fsdp --embed-size=1536 --n-layers=24 --n-heads=16 \
   --attn-head-size=96 --rope-size=32 --kv-latent-size=384 \
   --mlp-hidden-size=4096 --n-experts=8 --n-active-experts=2 \
-  --block-size=8192 --rope-theta=100000"
+  --block-size=8192 --rope-theta=100000 --dropout=0"
 EV="python scripts/eval_harness.py --batch-size=8"
 CHAT_TASKS="ifeval,gsm8k_cot_zeroshot,humaneval_instruct,mbpp_instruct"
 

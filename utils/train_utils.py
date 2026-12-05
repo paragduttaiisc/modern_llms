@@ -200,6 +200,16 @@ class LLMTrainer(Trainer):
             grows exponentially from lo to hi over the run, while AdamW stays
             at its base LR (no warmup or decay for either). See
             `create_scheduler`.
+        anneal_lr_mult, anneal_shape, anneal_final_mult: continued
+            training from a checkpoint: the LR multiplier goes from
+            `anneal_lr_mult` to `anneal_final_mult` (see `create_scheduler`).
+        anneal_warmup_iters: with `anneal_lr_mult`, first rise linearly
+            from 0 to `anneal_lr_mult` over this many steps (SFT), then
+            decay over the remaining steps.
+
+    `eval_dataset` may be a dict of named datasets (e.g. one validation set
+    per SFT data group): each gets its own `eval_<name>_loss`, and
+    `eval_loss` is their mean.
     """
 
     def __init__(
@@ -218,6 +228,7 @@ class LLMTrainer(Trainer):
             anneal_lr_mult: float | None = None,
             anneal_shape: str = "linear",
             anneal_final_mult: float = 0.0,
+            anneal_warmup_iters: int = 0,
             init_optimizer_from: str | None = None,
             log_step_offset: int = 0,
             **kwargs
@@ -270,6 +281,7 @@ class LLMTrainer(Trainer):
         self.anneal_lr_mult = anneal_lr_mult
         self.anneal_shape = anneal_shape
         self.anneal_final_mult = anneal_final_mult
+        self.anneal_warmup_iters = anneal_warmup_iters
         self.init_optimizer_from = init_optimizer_from
         if init_optimizer_from is not None:
             self.add_callback(_InitOptimizerCallback(self))
@@ -506,11 +518,14 @@ class LLMTrainer(Trainer):
             # the start and end; Hagele et al. 2024) or stays constant.
             start = self.anneal_lr_mult
             final = self.anneal_final_mult
-            total = max(1, num_training_steps)
+            warm = self.anneal_warmup_iters
+            total = max(1, num_training_steps - warm)
             shape = self.anneal_shape
 
             def anneal(step: int) -> float:
-                progress = min(step, total) / total
+                if step < warm:  # optional linear warmup (SFT)
+                    return start * (step + 1) / warm
+                progress = min(step - warm, total) / total
                 if shape == "constant":
                     return start
                 if shape == "1-sqrt":
@@ -671,9 +686,12 @@ class LLMTrainer(Trainer):
         ranks, so every rank returns the same accuracy. Runs at the model's
         current `active_frac` (full size when called from `evaluate`).
         """
-        dataset = HellaswagDataset(
-            "data/Hellaswag/hellaswag_tokenized.npy"
-        )
+        path = "data/Hellaswag/hellaswag_tokenized.npy"
+        if not os.path.exists(path):  # e.g. a local test machine
+            if self.accelerator.is_main_process:
+                print(f"{path} not found: skipping HellaSwag")
+            return float("nan")
+        dataset = HellaswagDataset(path)
 
         loader = DataLoader(
             dataset,
@@ -729,14 +747,32 @@ class LLMTrainer(Trainer):
 
         Returns the merged metrics dict.
         """
-        metrics = super().evaluate(
-            eval_dataset=eval_dataset,
-            ignore_keys=ignore_keys,
-            metric_key_prefix=metric_key_prefix,
-        )
+        datasets = eval_dataset if eval_dataset is not None \
+            else self.eval_dataset
+        if isinstance(datasets, dict):
+            # Named validation sets (SFT data groups): one HF eval each,
+            # without recursing into this method (HF's own dict handling
+            # would rerun HellaSwag for every set), and eval_loss = mean
+            metrics = {}
+            for name, ds in datasets.items():
+                metrics.update(super().evaluate(
+                    eval_dataset=ds, ignore_keys=ignore_keys,
+                    metric_key_prefix=f"{metric_key_prefix}_{name}"))
+            losses = [metrics[f"{metric_key_prefix}_{n}_loss"]
+                      for n in datasets]
+            metrics[f"{metric_key_prefix}_loss"] = sum(losses) / len(losses)
+            self.log({f"{metric_key_prefix}_loss":
+                      metrics[f"{metric_key_prefix}_loss"]})
+        else:
+            metrics = super().evaluate(
+                eval_dataset=eval_dataset,
+                ignore_keys=ignore_keys,
+                metric_key_prefix=metric_key_prefix,
+            )
         # Eval loss of every smaller Matryoshka size, logged as
         # eval_f<size>_loss / eval_f<size>_perplexity
-        for frac in self.matryoshka_fracs[1:]:
+        for frac in ([] if isinstance(datasets, dict)
+                     else self.matryoshka_fracs[1:]):
             self._llm.active_frac = frac
             try:
                 metrics.update(super().evaluate(

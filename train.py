@@ -35,6 +35,7 @@ For a quick smoke test, add `--dont-log --dont-save --dont-eval --n-iters=20
 --n-layers=2` and use fewer processes.
 """
 import argparse
+import json
 import math
 import os
 
@@ -47,6 +48,7 @@ from transformers import TrainingArguments, set_seed
 from model import Model, ModelConfig
 from utils import (
     LLMTrainer,
+    SFTDataset,
     TokenDataset,
     get_tokenizer,
 )
@@ -137,19 +139,60 @@ def main(args: argparse.Namespace):
     # (all GPUs, all micro-batches); with `resume_iter` it is used to skip
     # the shards already seen, since the HF data skipping is turned off
     # (`ignore_data_skip` below).
-    trainset = TokenDataset(
-        args.shard_list_file, block_size=args.block_size, subset="train",
-        resume_iter=resume_iter, batch_size=effective_token_size *
-        grad_accum_steps, interleave_shards=args.interleave_shards,
-        seed=args.seed)
-    valset = TokenDataset(
-        args.val_shard_list_file or args.shard_list_file,
-        block_size=args.block_size, subset="val")
-    if accelerator.is_main_process:
-        print("Tokenizer vocab size:", hrn(tokenizer.vocab_size))
-        print("Num tokens in trainset:", hrn(int(len(trainset.shard_paths) * 2e7)))
-        # Every shard is assumed to hold 2e7 tokens
-        print("Num tokens in valset:", hrn(int(len(valset.shard_paths) * 2e7)))
+    if args.sft_manifest:
+        # SFT: packed chat windows, loss on assistant output only, one
+        # validation set per data group (eval_<group>_loss)
+        windows_per_step = effective_token_size * grad_accum_steps \
+            // args.block_size
+        with open(args.sft_manifest) as f:
+            sft_manifest = json.load(f)
+        n_windows = sum(np.load(os.path.join(
+            os.path.dirname(os.path.abspath(args.sft_manifest)),
+            f"{p}.tokens.npy"), mmap_mode="r").shape[0]
+            for p in sft_manifest["train"])
+        if args.n_epochs is not None:
+            # The run length follows from the data
+            n_iters = n_windows * args.n_epochs // windows_per_step
+            if accelerator.is_main_process:
+                print(f"--n-iters {args.n_iters} -> {n_iters} "
+                      f"({args.n_epochs} epochs of {n_windows} windows)")
+            if args.last_decay_iter == args.n_iters:
+                args.last_decay_iter = n_iters
+            args.n_iters = n_iters
+        # Enough passes over the data for --n-iters steps (e.g. short sweeps)
+        n_epochs = args.n_epochs or math.ceil(
+            args.n_iters * windows_per_step / n_windows)
+        trainset = SFTDataset(
+            args.sft_manifest, "train", n_epochs=n_epochs,
+            resume_iter=resume_iter, windows_per_step=windows_per_step,
+            seed=args.seed)
+        if trainset.block_size != args.block_size:
+            raise ValueError(f"{args.sft_manifest} has windows of "
+                             f"{trainset.window} tokens; pass --block-size="
+                             f"{trainset.block_size}")
+        valset = {k[4:]: SFTDataset(args.sft_manifest, k)
+                  for k in sft_manifest if k.startswith("val_")}
+        if accelerator.is_main_process:
+            print("Tokenizer vocab size:", hrn(tokenizer.vocab_size))
+            print(f"SFT: {n_windows} windows x {n_epochs} epochs, "
+                  f"{args.n_iters} steps; val sets:",
+                  {k: len(v) for k, v in valset.items()})
+    else:
+        trainset = TokenDataset(
+            args.shard_list_file, block_size=args.block_size,
+            subset="train", resume_iter=resume_iter,
+            batch_size=effective_token_size * grad_accum_steps,
+            interleave_shards=args.interleave_shards, seed=args.seed)
+        valset = TokenDataset(
+            args.val_shard_list_file or args.shard_list_file,
+            block_size=args.block_size, subset="val")
+        if accelerator.is_main_process:
+            print("Tokenizer vocab size:", hrn(tokenizer.vocab_size))
+            # Every shard is assumed to hold 2e7 tokens
+            print("Num tokens in trainset:",
+                  hrn(int(len(trainset.shard_paths) * 2e7)))
+            print("Num tokens in valset:",
+                  hrn(int(len(valset.shard_paths) * 2e7)))
 
     # create model and optimizer
     # CLI names differ from config names (e.g. --embed-size -> embedding_size,
@@ -315,6 +358,7 @@ def main(args: argparse.Namespace):
         anneal_lr_mult=args.anneal_lr_mult,
         anneal_shape=args.anneal_shape,
         anneal_final_mult=args.anneal_final_mult,
+        anneal_warmup_iters=args.anneal_warmup_iters,
         init_optimizer_from=init_from,
         log_step_offset=args.log_step_offset,
     )
@@ -331,6 +375,8 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--shard-list-file", type=str, default="data/web_small_10B.json")
     parser.add_argument("--val-shard-list-file", type=str, default=None, help="Manifest whose val shards are used for eval (default: --shard-list-file); e.g. keep the pretraining val set while annealing on a new mix")
+    parser.add_argument("--sft-manifest", type=str, default=None, help="SFT: manifest.json of packed chat windows from scripts/build_sft_mix.py; replaces --shard-list-file and sets --n-iters from --n-epochs")
+    parser.add_argument("--n-epochs", type=int, default=None, help="With --sft-manifest: passes over the training windows; sets --n-iters (default: run --n-iters steps)")
     parser.add_argument("--interleave-shards", type=int, default=16, help="Mix the windows of this many training shards at a time in a seeded random order, so batches mix data sources (1 = read shards in order)")
     parser.add_argument("--save-dir", type=str, default="outputs")
     # Model shape. vocab_size must match the tokenizer (49216).
@@ -403,6 +449,7 @@ if __name__ == "__main__":
     parser.add_argument("--anneal-lr-mult", type=float, default=None, help="Continued-pretraining schedule instead of warmup + cosine: no warmup, the LR multiplier starts at this value (0.1 = where the cosine ends) and follows --anneal-shape")
     parser.add_argument("--anneal-shape", choices=["linear", "1-sqrt", "constant"], default="linear", help="--anneal-lr-mult decays to --anneal-final-mult over --n-iters (linear or 1-sqrt) or stays constant")
     parser.add_argument("--anneal-final-mult", type=float, default=0.0, help="LR multiplier that --anneal-shape linear/1-sqrt reaches at the last step (e.g. 0.001)")
+    parser.add_argument("--anneal-warmup-iters", type=int, default=0, help="With --anneal-lr-mult: rise linearly from 0 to it over this many steps first (e.g. for SFT)")
     parser.add_argument("--log-step-offset", type=int, default=0, help="Add this to the step logged to WandB (and `iters`), e.g. the earlier run's last step, so curves line up")
     # Logging / checkpoints / resuming
     parser.add_argument("--log-interval", type=int, default=10)

@@ -48,9 +48,13 @@ def get_tokenizer(tokenizer_path: str = "tokenizer") -> PreTrainedTokenizer:
             # (49171 -> <|im_end|>, <|reserved_token_0|> (49181) ->
             # <|vision_start|>), so every id, and every shard and
             # checkpoint, stayed valid. This list rebuilds that layout.
-            "<|vision_start|>"]
+            "<|vision_start|>",
+            # Reasoning tokens for the chat format (utils/chat.py), renamed
+            # in place from <|reserved_token_1|> / <|reserved_token_2|>.
+            "<think>", "</think>"]
+        # The remaining reserved tokens keep their original numbers (3..34)
         SPL_TOKS.extend([
-            f"<|reserved_token_{i}|>" for i in range(1, 65 - len(SPL_TOKS))])
+            f"<|reserved_token_{i}|>" for i in range(3, 67 - len(SPL_TOKS))])
         tokenizer.add_special_tokens({"additional_special_tokens": SPL_TOKS})
         tokenizer.save_pretrained(tokenizer_path)
     return tokenizer
@@ -180,6 +184,105 @@ class TokenDataset(IterableDataset[dict[str, torch.Tensor]]):
                 start = int(window_ids[j]) * bs
                 yield self._example(
                     np.asarray(shards[shard_ids[j]][start:start + bs + 1]))
+
+
+class SFTDataset(IterableDataset[dict[str, torch.Tensor]]):
+    """Stream packed SFT windows (made by `scripts/build_sft_mix.py`).
+
+    **Shards:** each shard holds `tokens` (uint16), `mask` (uint8, 1 =
+    assistant output to train on) and `seg` (uint8, the index of the
+    conversation within the window, 255 for padding), each [N, window], in
+    `<prefix>.{tokens,mask,seg}.npy`. `window` is the block size + 1.
+
+    **Example fields** (each [block_size]):
+    - **`input_ids`:** `tokens[:-1]`.
+    - **`labels`:** `tokens[1:]`, set to -100 unless the target is assistant
+      output in the same conversation.
+    - **`position_ids`:** positions that restart at 0 for each conversation,
+      for RoPE.
+    - **`segment_ids`:** `seg[:-1]`. The model uses them to keep packed
+      conversations from attending to each other.
+
+    **Order:** the training split goes through `n_epochs` passes, each a seeded
+    permutation of all windows. `resume_iter` (with `windows_per_step`) skips
+    exactly the windows already trained on, as `TokenDataset` does. Eval
+    splits are read in order, once.
+
+    Args:
+        manifest: `manifest.json` of the build. Shard prefixes are relative
+            to its directory.
+        subset: a manifest key (`"train"`, `"val_chat"`, ...).
+        n_epochs: passes over the training windows.
+        resume_iter: optimizer step being resumed from.
+        windows_per_step: windows consumed per optimizer step (all ranks
+            and micro-batches).
+        seed: seed of the window order.
+    """
+
+    def __init__(self, manifest: str, subset: str = "train",
+                 n_epochs: int = 1, resume_iter: int = 0,
+                 windows_per_step: int = 1, seed: int = 0) -> None:
+        import os
+        with open(manifest) as f:
+            data = json.load(f)
+        root = os.path.dirname(os.path.abspath(manifest))
+        self.prefixes = [os.path.join(root, p) for p in data[subset]]
+        self.window = data["window"]
+        self.block_size = self.window - 1
+        self.train = subset == "train"
+        self.n_epochs = n_epochs if self.train else 1
+        self.seed = seed
+        self.skip = resume_iter * windows_per_step if self.train else 0
+        self.counts = [np.load(f"{p}.tokens.npy", mmap_mode="r").shape[0]
+                       for p in self.prefixes]
+
+    def __len__(self) -> int:
+        """Windows yielded per epoch."""
+        return sum(self.counts)
+
+    @staticmethod
+    def example(tokens: np.ndarray, mask: np.ndarray,
+                seg: np.ndarray) -> dict[str, torch.Tensor]:
+        """One packed window (each [window]) -> model inputs and labels."""
+        tokens = tokens.astype(np.int64)
+        seg = seg.astype(np.int64)
+        same = seg[1:] == seg[:-1]
+        labels = np.where((mask[1:] == 1) & same, tokens[1:], -100)
+        s = seg[:-1]
+        idx = np.arange(len(s))
+        start = np.maximum.accumulate(
+            np.where(np.r_[True, s[1:] != s[:-1]], idx, 0))
+        return {
+            "input_ids": torch.from_numpy(tokens[:-1].copy()),
+            "attention_mask": torch.ones(len(s), dtype=torch.long),
+            "labels": torch.from_numpy(labels),
+            "position_ids": torch.from_numpy(idx - start),
+            "segment_ids": torch.from_numpy(s.copy()),
+        }
+
+    def __iter__(self):
+        info = get_worker_info()
+        if info is not None and info.num_workers > 1:
+            raise RuntimeError("SFTDataset is a single stream; use at most "
+                               "one DataLoader worker")
+        arrays = [{k: np.load(f"{p}.{k}.npy", mmap_mode="r")
+                   for k in ("tokens", "mask", "seg")} for p in self.prefixes]
+        shard = np.repeat(np.arange(len(arrays)), self.counts)
+        row = np.concatenate([np.arange(c) for c in self.counts])
+        n = len(shard)
+        skip = self.skip
+        for epoch in range(self.n_epochs):
+            if skip >= n:
+                skip -= n
+                continue
+            order = np.random.default_rng([self.seed, epoch]).permutation(n)\
+                if self.train else np.arange(n)
+            for j in order[skip:]:
+                a, r = arrays[shard[j]], row[j]
+                yield self.example(np.asarray(a["tokens"][r]),
+                                   np.asarray(a["mask"][r]),
+                                   np.asarray(a["seg"][r]))
+            skip = 0
 
 
 class HellaswagDataset(Dataset[dict[str, torch.Tensor]]):

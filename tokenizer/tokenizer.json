@@ -446,7 +446,7 @@
     },
     {
       "id": 49182,
-      "content": "<|reserved_token_1|>",
+      "content": "<think>",
       "single_word": false,
       "lstrip": false,
       "rstrip": false,
@@ -455,7 +455,7 @@
     },
     {
       "id": 49183,
-      "content": "<|reserved_token_2|>",
+      "content": "</think>",
       "single_word": false,
       "lstrip": false,
       "rstrip": false,

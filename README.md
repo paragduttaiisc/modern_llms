@@ -209,12 +209,18 @@ model/
 └── hyper_connections.py    mHC router (Sinkhorn–Knopp stream mixing)
 utils/
 ├── train_utils.py          LLMTrainer: optimizer groups, LR schedule, eval, logging
-├── data_utils.py           Sharded token dataset, HellaSwag dataset
+├── data_utils.py           Sharded token dataset, packed SFT dataset, HellaSwag dataset
+├── chat.py                 Chat format (render with loss mask, parse tool calls) and its Jinja template
 ├── spec_decode.py          Greedy and MTP speculative decoding (self or nested draft)
 ├── fast_decode.py          The same decoders with a static cache and CUDA graphs
 └── misc_utils.py           Helpers
 scripts/
 ├── token_frequencies.py    Token counts for the MTP draft vocabulary
+├── build_hq_mix.py         High-quality annealing mix (download, decontaminate, tokenize, mix)
+├── build_long_mix.py       Long-document mix for context extension
+├── build_sft_mix.py        SFT mix: convert, decontaminate, render and pack chat data
+├── eval_harness.py         lm-evaluation-harness benchmarks (base and chat format)
+├── long_context_eval.py    Loss by position and passkey retrieval
 └── extract_matryoshka.py   Save a smaller nested model as its own checkpoint
 tokenizer/                  StarCoderBase tokenizer + 64 special tokens (vocab 49,216)
 run.sh                      Example SLURM launch script
@@ -305,6 +311,26 @@ A model pretrained at 2,048 tokens can be extended to a longer context by contin
 - **Data:** long-context training needs documents that are actually long. `scripts/build_long_mix.py` collects ~1B tokens of documents of at least 4,096 tokens: books (PG-19), arXiv papers, repository-level Python (a repo's files concatenated in path order) and the longest documents of the HQ mix. Mixing in ~40% ordinary short-document data protects short-context quality.
 - **Example:** `run_long.sh` extends the HQ-annealed MoE from 2,048 to 8,192 tokens with `--rope-theta=100000`, on ~1.5B tokens, with the LR decaying from 0.03× to 0.001×.
 - **Evaluation:** `scripts/long_context_eval.py` reports the loss in position buckets over held-out long documents (a model that uses its context keeps improving deeper into a document) and passkey retrieval at 1k–8k tokens.
+
+### Supervised fine-tuning (chat, tools, reasoning)
+
+SFT turns the base model into a chat model that can call tools and reason before answering. It is one mixed stage: separate stages for chat, tools and reasoning tend to forget each other.
+
+- **Chat format** (`utils/chat.py`, also installed as the tokenizer's chat template): ChatML with the tokenizer's tool tokens and `<think>` / `</think>`.
+  - **Mode flag:** the system turn always ends with `/think` or `/no_think`.
+  - **Assistant turns:** each one starts with a `<think>…</think>` block, which is empty in no-think mode (hybrid reasoning, as in Qwen3).
+  - **Tool calls:** `<|tool_start|>{"name": …, "arguments": …}<|tool_end|>`, with results in a `tool` turn. Code execution is a tool named `python`.
+- **Data** (`scripts/build_sft_mix.py`): about 1B tokens from open SFT sets, converted to one schema and decontaminated against the eval sets.
+  - **Chat and instruction following:** SmolTalk, Tulu 3.
+  - **Tool calling:** APIGen, Hermes function calling, ToolACE, APIGen-MT.
+  - **Code and execution:** Code-Feedback, NuminaMath-TIR as `python` tool calls.
+  - **Math:** OpenMathInstruct-2, NuminaMath-CoT; 70% in think mode.
+  - **Agent trajectories:** AgentInstruct.
+  - **Safety:** CoCoNot, WildGuardMix, WildJailbreak, plus synthetic prompt injections in tool results.
+- **Packing:** conversations are packed into 8,192-token windows. Each window stores segment ids, so packed conversations don't attend to each other and their RoPE positions restart at 0. The loss covers only assistant output.
+- **Training:** `train.py --sft-manifest=data/SFT/manifest.json --n-epochs=2` with `--init-from` and `--anneal-lr-mult` plus `--anneal-warmup-iters`. Validation loss is reported for each data group (`eval_<group>_loss`). `run_sft.sh` runs an LR sweep (`sweep`) or the full run (`train <mult>`), then the evals.
+- **Using the model:** `python infer.py --chat --prompt "…" [--think] [--tools tools.json] [--interactive]`.
+- **Evals:** `scripts/eval_harness.py --apply-chat-template [--think]` runs IFEval, GSM8K, HumanEval, MBPP and MMLU in the chat format.
 
 ### Multi-token prediction
 
@@ -420,6 +446,7 @@ Every size must give whole-number dimensions (768·f, 12·f heads, 128·f latent
 | `--init-from` | — | Start a new run from this checkpoint's weights and optimizer state |
 | `--anneal-lr-mult` / `--anneal-shape` | — / linear | No warmup; the LR multiplier starts at this value and decays to `--anneal-final-mult` (linear, 1-sqrt) or stays (constant) |
 | `--anneal-final-mult` | 0 | LR multiplier the decay reaches at the last step |
+| `--anneal-warmup-iters` | 0 | With `--anneal-lr-mult`: rise linearly to it over this many steps first (SFT) |
 | `--log-step-offset` | 0 | Added to the step logged to WandB |
 | `--muon-lr` / `--adamw-lr` | 0.02 / 1e-3 | Base learning rates |
 | `--muon-weight-decay` / `--adamw-weight-decay` | 0.01 / 0.1 | Weight decay |
@@ -430,6 +457,7 @@ Every size must give whole-number dimensions (768·f, 12·f heads, 128·f latent
 | `--shard-list-file` | `data/web_small_10B.json` | Data manifest |
 | `--val-shard-list-file` | `--shard-list-file` | Manifest whose val shards are used for eval |
 | `--interleave-shards` | 16 | Mix the windows of this many shards at a time (1 = read shards in order) |
+| `--sft-manifest` / `--n-epochs` | — / — | SFT: packed chat windows from `scripts/build_sft_mix.py`; `--n-epochs` sets `--n-iters` |
 | `--eval-interval` / `--save-interval` | 500 / 5000 | Steps between evals / checkpoints |
 | `--resume-training` | off | Resume from the latest checkpoint in `--save-dir` |
 | `--wandb-run-name` | — | Log to WandB under this name |
@@ -447,6 +475,10 @@ python infer.py --save-dir=outputs/checkpoint-xxx --prompt "Hello" --use-cache \
 # MTP checkpoints: greedy vs. self-speculative decoding
 # (reports tokens per forward pass, draft acceptance and speedup)
 python infer.py --save-dir=outputs/checkpoint-xxx --prompt "Hello" --speculative --max-new-tokens=256
+
+# SFT checkpoints: chat (--think for reasoning mode, --tools=tools.json to offer tools,
+# --interactive for a multi-turn session where you type in tool results)
+python infer.py --save-dir=models/<SFTRun>/checkpoint-xxx --chat --prompt "What is 17 * 23?" --think
 ```
 
 Add `--cuda-graphs` to `--speculative` to decode with a static KV cache and CUDA graphs (`utils/fast_decode.py`). At batch size 1 most of the time otherwise goes to launching kernels from Python. Add `--compile` as well to fuse each step's kernels with `torch.compile` before capture (about 3× fewer kernels per step; the first run compiles). On an A100 with a 124M MTP4 checkpoint (5 prompts × 128 tokens), greedy decoding went from 64 tok/s (eager) to 390 (graphs) and 651 (graphs + fusion), and self-speculative decoding reached 1048 tok/s, with the same output as eager decoding (exact in fp32). It supports dense models; MoE layers can't be captured on GPUs where `grouped_mm` syncs with the CPU, such as A100 and RTX 30xx.
@@ -464,7 +496,12 @@ At every eval interval, the trainer reports:
 
 ```bash
 python scripts/eval_harness.py --save-dir=models/<Run>/checkpoint-<step>
+# SFT checkpoints, in the chat format (code tasks run model-written code)
+HF_ALLOW_CODE_EVAL=1 python scripts/eval_harness.py --save-dir=... --apply-chat-template \
+    --tasks=ifeval,gsm8k_cot_zeroshot,humaneval_instruct --num-fewshot=0 --confirm-run-unsafe-code
 ```
+
+`--log-results a.json b.json …` logs saved results (of this script or `scripts/long_context_eval.py`) to a WandB run in one row, for evals that ran in parallel.
 
 Training logs the total loss and its parts (`lm_loss`, `mtp_loss`, `router_loss`), perplexity, tokens/sec, learning rate per optimizer, and per-expert load and importance.
 
@@ -509,7 +546,7 @@ Training logs the total loss and its parts (`lm_loss`, `mtp_loss`, `router_loss`
   - early exit for easy tokens,
   - few-loop drafts verified by full loops for self-speculative decoding.
 - [ ] **Engrams**: a learnable external key-value memory for retrieval beyond the context window.
-- [ ] **Supervised fine-tuning (SFT)**: instruction-following with prompt templates.
+- [x] **Supervised fine-tuning (SFT)**: chat, tool calling, code execution and hybrid `<think>` reasoning in one mixed stage, on packed conversations.
 - [ ] **Preference optimization**: RLHF / DPO / GRPO.
 - [ ] **LoRA**: low-rank adapters for efficient fine-tuning.
 - [ ] **RAG**: retrieval from a vector database.
