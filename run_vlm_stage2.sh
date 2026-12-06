@@ -20,8 +20,10 @@ mkdir -p logs models
 
 # source:weight. Weights are per sample (the loader picks a source, then a
 # sample); about each source's sample count (in thousands) so all are seen
-# about once per epoch, then scaled: embodied/pointing up, captions down.
-MIX="onevision:2500 m4_instruct:500 llava_video:300 llava_cot:100
+# about once per epoch, then scaled: embodied/pointing up, captions down
+# (LLaVA-Video: 96k samples, 1.6 epochs). One epoch of OneVision is ~9.9k
+# steps (simulated packing, 85% window fill, 15% text windows).
+MIX="onevision:2500 m4_instruct:500 llava_video:150 llava_cot:100
      cosmos_robovqa:185 sharerobot_planning:150 sharerobot_afftraj:40 robopoint:300
      pixmo_points:135 refcoco:28 vg:108 sat:172 synthdog:60 recap558k:150"
 TRAIN="" ; VAL=""
