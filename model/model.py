@@ -325,14 +325,18 @@ class Model(PreTrainedModel, GenerationMixin):
     # Building blocks of the forward pass
     # ------------------------------------------------------------------ #
 
-    def _embed(self, input_ids: torch.Tensor, frac: float) -> torch.Tensor:
+    def _embed(self, input_ids: torch.Tensor, frac: float,
+               inputs_embeds: torch.Tensor | None = None) -> torch.Tensor:
         """Token ids [B, T] -> residual stream [B, T, C'] (C' = frac * C).
 
         No positional embedding is added here: position enters only through
         RoPE inside attention. With mHC the stream is copied into
         `num_residual_streams` parallel streams, giving [B, T, S, C].
+        `inputs_embeds` [B, T, C] (e.g. text embeddings with image features
+        scattered in, from the VLM) replaces the embedding lookup.
         """
-        x = self.tok_emb_table(input_ids)
+        x = self.tok_emb_table(input_ids) if inputs_embeds is None\
+            else inputs_embeds
         if frac < 1.0:  # Matryoshka: residual stream = first d' dims
             x = x[..., :round(self.config.embedding_size * frac)]
         x = self.emb_drop(x)
@@ -653,6 +657,7 @@ class Model(PreTrainedModel, GenerationMixin):
         matryoshka_frac: float | None = None,
         position_ids: torch.Tensor | None = None,
         segment_ids: torch.Tensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
         **kwargs,
     ) -> CausalLMOutputWithPast:
         """Standard HF forward.
@@ -691,6 +696,10 @@ class Model(PreTrainedModel, GenerationMixin):
                 built once per forward: a flex-attention `BlockMask`, or a
                 dense boolean SDPA mask when training with dropout > 0
                 (flex has no dropout).
+            inputs_embeds: [B, T, C] input embeddings used instead of looking
+                up `input_ids` (which still give the shape and labels); the
+                VLM passes text embeddings with image features scattered in.
+                Not supported with Matryoshka all-sizes training.
         """
         packed = self._packed_window(
             position_ids, segment_ids, past_key_values)
@@ -701,12 +710,15 @@ class Model(PreTrainedModel, GenerationMixin):
             and labels is not None
             and not return_per_sample_loss
         ):
+            if inputs_embeds is not None:
+                raise ValueError("inputs_embeds isn't supported with train_fracs")
             return self._all_sizes_training_forward(
                 input_ids, attention_mask, labels, num_items_in_batch, packed)
         frac = self.active_frac if matryoshka_frac is None else matryoshka_frac
         return self._forward(input_ids, attention_mask, labels,
                              num_items_in_batch, past_key_values, use_cache,
-                             return_per_sample_loss, frac, packed)
+                             return_per_sample_loss, frac, packed,
+                             inputs_embeds)
 
     def _packed_window(
         self,
@@ -744,6 +756,7 @@ class Model(PreTrainedModel, GenerationMixin):
         return_per_sample_loss: bool,
         frac: float,
         packed: PackedWindow | None = None,
+        inputs_embeds: torch.Tensor | None = None,
     ) -> CausalLMOutputWithPast:
         """forward() at width `frac`. Not `self.forward`: Accelerate wraps
         that in autocast, and re-entering the wrapper per size inside one
@@ -764,7 +777,7 @@ class Model(PreTrainedModel, GenerationMixin):
             # reused by every size, and autograd has saved it already.
             labels = labels.masked_fill(attention_mask == 0, -100)
 
-        x = self._embed(input_ids, frac)
+        x = self._embed(input_ids, frac, inputs_embeds)
         # Number of already-cached tokens = position of the first new token.
         past_length = past_key_values.get_seq_length()\
             if past_key_values is not None else 0

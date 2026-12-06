@@ -368,8 +368,11 @@ class LLMTrainer(Trainer):
         # optimizer creation, e.g. for some FSDP setups. Parameter names keep
         # their substrings either way, so the routing rules still apply.
         opt_model = model if model is not None else self._llm
+        # Subclasses can take params out of the name rules into groups of
+        # their own (e.g. the VLM's vision encoders); none by default.
+        claimed, extra_groups = self._extra_param_groups(opt_model)
         for name, p in opt_model.named_parameters():
-            if not p.requires_grad:
+            if not p.requires_grad or id(p) in claimed:
                 continue
 
             is_router = "router" in name.lower()
@@ -460,7 +463,7 @@ class LLMTrainer(Trainer):
             "algorithm": "adamw",
             "lr": self.args.learning_rate,
             "wd": self.args.weight_decay,
-        }], lr=self.muon_lr, wd=self.muon_weight_decay,
+        }, *extra_groups], lr=self.muon_lr, wd=self.muon_weight_decay,
         orthogonalization_strategy="newton_schulz", use_cautious_wd=False,
         adam_betas=(self.args.adam_beta1, self.args.adam_beta2),
         adam_eps=self.args.adam_epsilon, is_adamw=True, foreach=None,
@@ -469,6 +472,18 @@ class LLMTrainer(Trainer):
         compile_update=not self.is_fsdp_enabled)
 
         return self.optimizer
+
+    def _extra_param_groups(
+            self, model: torch.nn.Module,
+    ) -> tuple[set[int], list[dict]]:
+        """Hook for subclasses: (ids of params handled here, extra groups).
+
+        The params whose `id` is in the set skip `create_optimizer`'s name
+        rules; the groups (muonium param-group dicts, e.g. `{"params": [...],
+        "algorithm": "adamw", "lr": ..., "wd": ...}`) are appended after the
+        built-in ones. The base trainer adds none.
+        """
+        return set(), []
 
     def create_scheduler(
         self,
