@@ -501,6 +501,8 @@ HF_ALLOW_CODE_EVAL=1 python scripts/eval_harness.py --save-dir=... --apply-chat-
     --tasks=ifeval,gsm8k_cot_zeroshot,humaneval_instruct --num-fewshot=0 --confirm-run-unsafe-code
 ```
 
+`--gpus=0,1,…` shards every task over several GPUs (each takes every N-th example) and merges the per-example scores with lm-eval's own aggregation, which gives exactly the single-run numbers. Batched generation handles left padding (per-row RoPE positions and a padding mask in the cached attention), and in chat runs each row stops at its own `<|im_end|>`. Greedy outputs of the bf16 MoE still depend slightly on batch composition: IFEval moves by about ±1 point between batch 1 and batch 16.
+
 `--log-results a.json b.json …` logs saved results (of this script or `scripts/long_context_eval.py`) to a WandB run in one row, for evals that ran in parallel.
 
 Training logs the total loss and its parts (`lm_loss`, `mtp_loss`, `router_loss`), perplexity, tokens/sec, learning rate per optimizer, and per-expert load and importance.

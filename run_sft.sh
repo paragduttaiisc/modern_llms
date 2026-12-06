@@ -17,7 +17,8 @@
 # pipeline and caches its datasets. After the full run: chat evals of the
 # final checkpoint (IFEval, GSM8K with and without thinking, HumanEval, MBPP,
 # MMLU, long context) and base-format evals of the starting checkpoint for
-# comparison, in parallel on the 8 GPUs, each logged in one WandB session.
+# comparison, each task sharded over the 8 GPUs, logged in
+# one WandB session per run.
 source ~/miniconda3/etc/profile.d/conda.sh && conda activate dl
 cd "$(dirname "$0")"
 export PYTORCH_ALLOC_CONF=expandable_segments:True
@@ -34,7 +35,9 @@ MODEL_FLAGS="--fsdp --embed-size=1536 --n-layers=24 --n-heads=16 \
   --attn-head-size=96 --rope-size=32 --kv-latent-size=384 \
   --mlp-hidden-size=4096 --n-experts=8 --n-active-experts=2 \
   --block-size=8192 --rope-theta=100000 --dropout=0"
-EV="python scripts/eval_harness.py --batch-size=8"
+# Each task is also sharded over the GPUs (--gpus)
+EV="python scripts/eval_harness.py --batch-size=16"
+ALL_GPUS=0,1,2,3,4,5,6,7
 CHAT_TASKS="ifeval,gsm8k_cot_zeroshot,humaneval_instruct,mbpp_instruct"
 
 # train RUN_NAME LR_MULT WARMUP [extra train.py flags]
@@ -75,16 +78,17 @@ fi
 
 if [ "$MODE" = sweep ]; then
   # Short runs (decaying over 300 steps), compared on per-group val loss
-  # and IFEval (100 prompts) at their last step
+  # and IFEval at their last step
   for mult in 0.03 0.1; do
     run=$NAME-sweep$mult
     [ -e models/$run/DONE ] || train "$run" "$mult" 30 --n-iters=300 \
         --eval-interval=100 --save-interval=300 || exit 1
     read -r step ckpt <<< "$(last_ckpt models/$run)"
-    CUDA_VISIBLE_DEVICES=0 $EV --save-dir="$ckpt" --apply-chat-template \
-        --tasks=ifeval --num-fewshot=0 --limit=100 \
-        --output="$ckpt/ifeval100.json" > "logs/$run.ifeval.log" 2>&1
-    $EV --log-results "$ckpt/ifeval100.json" --wandb-run-name="$run" \
+    # Full IFEval (541 prompts), sharded over the GPUs
+    $EV --gpus=$ALL_GPUS --save-dir="$ckpt" --apply-chat-template \
+        --tasks=ifeval --num-fewshot=0 \
+        --output="$ckpt/ifeval.json" > "logs/$run.ifeval.log" 2>&1
+    $EV --log-results "$ckpt/ifeval.json" --wandb-run-name="$run" \
         --wandb-step=$((INIT_STEP + step)) >> "logs/$run.ifeval.log" 2>&1
   done
   exit 0
@@ -96,32 +100,31 @@ SAVE=models/$NAME
 [ -e $SAVE/DONE ] || train $NAME "$MULT" 100 --n-epochs=2 \
     --eval-interval=500 --save-interval=500 || exit 1
 
-# Evals, in parallel on the 8 GPUs; results are logged afterwards, one
-# WandB session per run
+# Evals one after another, each task sharded over the 8 GPUs; results are
+# logged afterwards, one WandB session per run
 read -r STEP CKPT <<< "$(last_ckpt $SAVE)"
 echo "=== evals on $CKPT (WandB step $((INIT_STEP + STEP))) $(date)" >> logs/$NAME.log
 E=$CKPT/evals; B=$INIT/evals_base; mkdir -p "$E" "$B"
-run_eval() {  # GPU LOG OUT ARGS...
-  local gpu=$1 log=$2 out=$3; shift 3
-  [ -e "$out" ] || CUDA_VISIBLE_DEVICES=$gpu "$@" --output="$out" > "$log" 2>&1
+ev() {  # OUT ARGS...: eval_harness on all GPUs, skipped if OUT exists
+  local out=$1; shift
+  [ -e "$out" ] || $EV --gpus=$ALL_GPUS --confirm-run-unsafe-code "$@" \
+      --output="$out" >> logs/$NAME.evals.log 2>&1
 }
-C="--apply-chat-template --num-fewshot=0 --confirm-run-unsafe-code"
+C="--apply-chat-template --num-fewshot=0"
 G="--gen-kwargs=max_gen_toks=1024"
-( run_eval 0 logs/$NAME.ev_long.log "$E/long.json" python scripts/long_context_eval.py \
-      --save-dir="$CKPT" --docs=data/LongMix8k/val_000000.npy
-  run_eval 0 logs/$NAME.ev_mmlu.log "$E/mmlu.json" $EV --save-dir="$CKPT" \
-      --apply-chat-template --fewshot-as-multiturn --tasks=mmlu --num-fewshot=5 ) &
-run_eval 1 logs/$NAME.ev_ifeval.log "$E/ifeval.json" $EV --save-dir="$CKPT" $C --tasks=ifeval &
-run_eval 2 logs/$NAME.ev_gsm8k.log "$E/gsm8k.json" $EV --save-dir="$CKPT" $C $G --tasks=gsm8k_cot_zeroshot &
-run_eval 3 logs/$NAME.ev_gsm8k_think.log "$E/gsm8k_think.json" $EV --save-dir="$CKPT" $C $G --think --tasks=gsm8k_cot_zeroshot &
-run_eval 4 logs/$NAME.ev_code.log "$E/code.json" $EV --save-dir="$CKPT" $C --tasks=humaneval_instruct,mbpp_instruct &
-run_eval 5 logs/$NAME.ev_base_ifeval.log "$B/ifeval.json" $EV --save-dir=$INIT --tasks=ifeval --num-fewshot=0 &
-run_eval 6 logs/$NAME.ev_base_gsm8k.log "$B/gsm8k.json" $EV --save-dir=$INIT --tasks=gsm8k --num-fewshot=5 &
-( run_eval 7 logs/$NAME.ev_base_humaneval.log "$B/humaneval.json" $EV --save-dir=$INIT \
-      --tasks=humaneval --num-fewshot=0 --confirm-run-unsafe-code
-  run_eval 7 logs/$NAME.ev_base_mbpp.log "$B/mbpp.json" $EV --save-dir=$INIT \
-      --tasks=mbpp --num-fewshot=3 --confirm-run-unsafe-code ) &
-wait
+[ -e "$E/long.json" ] || CUDA_VISIBLE_DEVICES=0 python scripts/long_context_eval.py \
+    --save-dir="$CKPT" --docs=data/LongMix8k/val_000000.npy \
+    --output="$E/long.json" > logs/$NAME.ev_long.log 2>&1
+ev "$E/mmlu.json" --save-dir="$CKPT" --apply-chat-template --fewshot-as-multiturn \
+    --tasks=mmlu --num-fewshot=5
+ev "$E/ifeval.json" --save-dir="$CKPT" $C --tasks=ifeval
+ev "$E/gsm8k.json" --save-dir="$CKPT" $C $G --tasks=gsm8k_cot_zeroshot
+ev "$E/gsm8k_think.json" --save-dir="$CKPT" $C $G --think --tasks=gsm8k_cot_zeroshot
+ev "$E/code.json" --save-dir="$CKPT" $C --tasks=humaneval_instruct,mbpp_instruct
+ev "$B/ifeval.json" --save-dir=$INIT --tasks=ifeval --num-fewshot=0
+ev "$B/gsm8k.json" --save-dir=$INIT --tasks=gsm8k --num-fewshot=5
+ev "$B/humaneval.json" --save-dir=$INIT --tasks=humaneval --num-fewshot=0
+ev "$B/mbpp.json" --save-dir=$INIT --tasks=mbpp --num-fewshot=3
 $EV --log-results "$E"/*.json --wandb-run-name=$NAME --wandb-step=$((INIT_STEP + STEP)) >> logs/$NAME.log 2>&1
 $EV --log-results "$B"/*.json --wandb-run-name=MoE-8x2-100B-QKNorm-Long8k --wandb-step=$INIT_STEP >> logs/$NAME.log 2>&1
 echo "=== evals done $(date)" >> logs/$NAME.log
