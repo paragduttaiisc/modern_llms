@@ -773,9 +773,11 @@ class LLMTrainer(Trainer):
                 metrics.update(super().evaluate(
                     eval_dataset=ds, ignore_keys=ignore_keys,
                     metric_key_prefix=f"{metric_key_prefix}_{name}"))
-            losses = [metrics[f"{metric_key_prefix}_{n}_loss"]
-                      for n in datasets]
-            metrics[f"{metric_key_prefix}_loss"] = sum(losses) / len(losses)
+            # A set with no batches on some rank has no loss key: skip it
+            losses = [metrics[k] for n in datasets
+                      if (k := f"{metric_key_prefix}_{n}_loss") in metrics]
+            metrics[f"{metric_key_prefix}_loss"] = sum(losses) / len(losses) \
+                if losses else float("nan")
             self.log({f"{metric_key_prefix}_loss":
                       metrics[f"{metric_key_prefix}_loss"]})
         else:

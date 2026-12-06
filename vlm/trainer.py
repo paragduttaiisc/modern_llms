@@ -28,6 +28,37 @@ from utils import LLMTrainer
 
 from .data import collate
 
+
+class EvenBatches:
+    """Eval loader wrapper: every rank stops after the same number of batches.
+
+    The eval sets shard themselves per (rank, worker) and pack windows per
+    stream, so ranks get different window counts (64 text windows over 8
+    ranks x 6 workers: 12 on rank 0, 6 on rank 7). Under FSDP every forward
+    is a collective, so uneven counts desync the ranks and end in an NCCL
+    timeout. Each step all-reduces "I have a batch" (MIN) and all ranks stop
+    as soon as one is out; the few windows past that are skipped.
+    """
+
+    def __init__(self, loader: DataLoader) -> None:
+        self.loader, self.dataset = loader, loader.dataset
+
+    def __iter__(self):
+        dist = torch.distributed.is_available() and torch.distributed.is_initialized()
+        dev = torch.device("cuda", torch.cuda.current_device()) \
+            if torch.cuda.is_available() else torch.device("cpu")
+        it = iter(self.loader)
+        while True:
+            batch = next(it, None)
+            if dist:
+                ok = torch.tensor([int(batch is not None)], device=dev)
+                torch.distributed.all_reduce(ok, op=torch.distributed.ReduceOp.MIN)
+                if not ok.item():
+                    return
+            elif batch is None:
+                return
+            yield batch
+
 TRAINABLE_FILE = "vlm_trainable.safetensors"
 
 
@@ -79,9 +110,22 @@ class VLMTrainer(LLMTrainer):
     def get_train_dataloader(self) -> DataLoader:
         return self._loader(self.train_dataset, self.args.per_device_train_batch_size)
 
-    def get_eval_dataloader(self, eval_dataset=None) -> DataLoader:
+    def get_eval_dataloader(self, eval_dataset=None):
         ds = eval_dataset if eval_dataset is not None else self.eval_dataset
-        return self._loader(ds, self.args.per_device_eval_batch_size)
+        return EvenBatches(self._loader(ds, self.args.per_device_eval_batch_size))
+
+    def log(self, logs: dict, *args, **kwargs) -> None:
+        # Peak GPU memory since the start (max over ranks), to size batches.
+        # HF calls log() with "loss" on every rank, so the all-reduce is safe.
+        if "loss" in logs and torch.cuda.is_available():
+            peak = torch.tensor([torch.cuda.max_memory_allocated(),
+                                 torch.cuda.max_memory_reserved()], device="cuda",
+                                dtype=torch.float64)
+            if torch.distributed.is_initialized():
+                torch.distributed.all_reduce(peak, op=torch.distributed.ReduceOp.MAX)
+            logs["mem_peak_alloc_gb"] = round(peak[0].item() / 2**30, 2)
+            logs["mem_peak_reserved_gb"] = round(peak[1].item() / 2**30, 2)
+        super().log(logs, *args, **kwargs)
 
     def evaluate_hellaswag(self) -> float:
         if self.skip_hellaswag:

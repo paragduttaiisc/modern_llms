@@ -3,8 +3,12 @@
 # encoders), from the SFT LLM + stage 1's projector, on the converted VLM
 # sources plus text SFT replay windows. ZeRO-2 via FSDP2, pure bf16.
 #
-#   ./run_vlm_stage2.sh smoke          # 30 steps: memory, tokens/s, no save
-#   ./run_vlm_stage2.sh train N_ITERS  # the full stage 2
+#   ./run_vlm_stage2.sh smoke [flags]          # 30 steps: memory, tokens/s, no save
+#   ./run_vlm_stage2.sh train N_ITERS [flags]  # the full stage 2
+#
+# Extra flags override COMMON (argparse keeps the last value). SMOKE_NAME
+# sets the smoke log's suffix, to compare several settings; SMOKE_EVAL=1
+# evaluates at the start and at step 15 (32 windows per text val group).
 #
 # Runs from a separate copy of the vlm branch (not the main checkout), with
 # data -> the shared data directory. Sources missing from data/VLM are left
@@ -44,17 +48,22 @@ echo "val:   $VAL"
 COMMON=(--stage=2 --llm=$LLM --init-vlm=$INIT --train-sources="$TRAIN"
         --val-sources="$VAL" --text-manifest=data/SFT/manifest.json --text-frac=0.15
         --text-val-groups=chat,code,math,tools --text-val-windows=64
-        # The text SFT fit at 8k without block checkpointing, but the trained
-        # encoders add a few GB per GPU (OOM at the logits in backward)
+        # LLM block checkpointing is needed (OOM at the logits in backward
+        # without it). Measured, 262k tokens/step either way (torch peak
+        # reserved per GPU, step time): 1 window x accum 4: 23.4 GB, 7.1 s;
+        # 2 x 2: 29.1 GB, 6.4 s; 1 x 4 with 12 of 24 blocks checkpointed:
+        # 31.0 GB, 6.3 s; 2 x 2 with 18: 35.7 GB, 10.5 s (allocator pressure);
+        # 4 x 1: 34.4 GB, 6.0 s (used).
         --fsdp --compile --activation-checkpointing
-        --batch-size=1 --grad-accum-steps=4 --max-images=40
+        --batch-size=4 --grad-accum-steps=1 --max-images=40
         --muon-lr=2e-3 --adamw-lr=1e-4 --encoder-lr=2e-5
         --lr-shape=1-sqrt --final-lr-mult=0.001 --num-workers=6)
 
 if [ "$MODE" = smoke ]; then
   accelerate launch --num_processes=8 train_vlm.py "${COMMON[@]}" \
-      --n-iters=30 --warmup-iters=5 --dont-save --dont-eval --log-interval=5 \
-      --save-dir=models/$NAME-smoke 2>&1 | tee logs/$NAME-smoke.log
+      --n-iters=30 --warmup-iters=5 --dont-save --log-interval=5 \
+      $([ -n "$SMOKE_EVAL" ] && echo --eval-interval=15 --text-val-windows=32 || echo --dont-eval) \
+      --save-dir=models/$NAME-smoke "${@:2}" 2>&1 | tee "logs/$NAME-smoke${SMOKE_NAME:+-$SMOKE_NAME}.log"
   exit "${PIPESTATUS[0]}"
 fi
 
@@ -66,7 +75,7 @@ for attempt in 1 2 3; do
   echo "=== $NAME attempt $attempt $(date)" >> "logs/$NAME.log"
   accelerate launch --num_processes=8 train_vlm.py "${COMMON[@]}" \
       --n-iters="$ITERS" --warmup-iters=100 --eval-interval=1000 --save-interval=1000 \
-      --save-dir="$save" --wandb-run-name="$NAME" --resume-training \
+      --save-dir="$save" --wandb-run-name="$NAME" --resume-training "${@:3}" \
       2>&1 | grep --line-buffered -v -E "UNEXPECTED|^text_model|^logit_|^Key |^---|Loading weights" \
       >> "logs/$NAME.log"
   [ "${PIPESTATUS[0]}" -eq 0 ] && { date > "$save/DONE"; exit 0; }

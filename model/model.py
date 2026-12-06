@@ -372,6 +372,8 @@ class Model(PreTrainedModel, GenerationMixin):
         With `block_checkpoint`, each block is recomputed in backward instead
         of storing its activations (less memory, about one extra forward).
         This is only done in training with grad enabled and no KV cache.
+        `config.block_checkpoint_layers = n` (if set) checkpoints only the
+        first n blocks, trading the spare memory for less recompute.
 
         `packed` (training only, no cache) gives every block the RoPE
         positions and attention mask of a packed window.
@@ -382,8 +384,11 @@ class Model(PreTrainedModel, GenerationMixin):
         recompute = getattr(self.config, "block_checkpoint", False)\
             and self.training and torch.is_grad_enabled()\
             and past_key_values is None
+        n_recompute = getattr(self.config, "block_checkpoint_layers", None)
+        if n_recompute is None:
+            n_recompute = len(self.layers)
         for i, layer in enumerate(self.layers):
-            if recompute:
+            if recompute and i < n_recompute:
                 x, router_loss = checkpoint(
                     layer, x, self.rotary_emb, past_key_values=None,
                     past_length=past_length, layer_idx=i, frac=frac,

@@ -291,7 +291,9 @@ class TextWindows(IterableDataset):
         world = int(os.environ.get("WORLD_SIZE", 1))
         info = get_worker_info()
         wid, nw = (info.id, info.num_workers) if info else (0, 1)
-        sid, n = rank * nw + wid, world * nw
+        # Window k goes to rank k % world (so every rank gets the same count
+        # when max_windows is a multiple of world), then to that rank's
+        # workers in turn.
         k = 0
         for p in self.prefixes:
             a = {key: np.load(f"{p}.{key}.npy", mmap_mode="r")
@@ -299,7 +301,7 @@ class TextWindows(IterableDataset):
             for r in range(a["tokens"].shape[0]):
                 if self.max_windows is not None and k >= self.max_windows:
                     return
-                if k % n == sid:
+                if k % world == rank and (k // world) % nw == wid:
                     yield text_example(a["tokens"][r], a["mask"][r], a["seg"][r])
                 k += 1
 

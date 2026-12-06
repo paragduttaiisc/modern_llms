@@ -75,6 +75,7 @@ def build_llm(args) -> Model:
                          f"{llm.config.block_size}")
     llm.config.dropout = 0.0  # packed windows use flex attention (no dropout)
     llm.config.block_checkpoint = args.activation_checkpointing
+    llm.config.block_checkpoint_layers = args.checkpoint_layers
     return llm
 
 
@@ -251,6 +252,9 @@ if __name__ == "__main__":
     p.add_argument("--adamw-weight-decay", type=float, default=0.0)
     p.add_argument("--max-grad-norm", type=float, default=1.0)
     p.add_argument("--activation-checkpointing", action="store_true")
+    p.add_argument("--checkpoint-layers", type=int, default=None,
+                   help="With --activation-checkpointing, checkpoint only the first N "
+                        "LLM blocks (default: all)")
     p.add_argument("--compile", action="store_true", help="torch.compile the LLM")
     p.add_argument("--num-workers", type=int, default=6)
     p.add_argument("--seed", type=int, default=2026)
