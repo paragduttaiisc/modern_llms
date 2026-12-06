@@ -319,6 +319,8 @@ class Model(PreTrainedModel, GenerationMixin):
             "input_ids": input_ids,
             "past_key_values": past_key_values,
             "use_cache": kwargs.get("use_cache", True),
+            # Left padding of batched prompts (see `_padded_batch`)
+            "attention_mask": kwargs.get("attention_mask"),
         }
 
     # ------------------------------------------------------------------ #
@@ -675,6 +677,9 @@ class Model(PreTrainedModel, GenerationMixin):
         Args:
             input_ids: [B, T] token ids.
             attention_mask: [B, T], 0 marks padding; those labels are ignored.
+                With a KV cache ([B, past + T] from `generate`), left padding
+                is handled: padded keys are hidden and RoPE positions skip
+                the padding (`_padded_batch`).
             labels: [B, T] targets already shifted by one (labels[:, t] is
                 token t+1), -100 = ignore. The shift is done by the dataset,
                 not here.
@@ -703,6 +708,9 @@ class Model(PreTrainedModel, GenerationMixin):
         """
         packed = self._packed_window(
             position_ids, segment_ids, past_key_values)
+        if packed is None:
+            packed = self._padded_batch(
+                attention_mask, past_key_values, input_ids.shape[1])
         if (
             len(self.train_fracs) > 0
             and matryoshka_frac is None
@@ -744,6 +752,45 @@ class Model(PreTrainedModel, GenerationMixin):
             flex = not (self.training and self.config.dropout > 0)
             attn_mask = packed_attention_mask(segment_ids, flex)
         return PackedWindow(position_ids, segment_ids, attn_mask)
+
+    def _padded_batch(
+        self,
+        attention_mask: torch.Tensor | None,
+        past_key_values: Cache | None,
+        T: int,
+    ) -> PackedWindow | None:
+        """Cached forward of a padded batch (batched generation with left
+        padding): per-row RoPE positions that skip the padding, and an
+        attention mask that hides padded keys. None when nothing is padded,
+        which keeps the ordinary path (and its numerics) unchanged.
+
+        `attention_mask` covers the cached tokens and the T new ones, as HF
+        `generate` passes it ([B, past + T]); a [B, T] mask is taken to mean
+        that the cache holds no padding. A padded query still attends to its
+        own key, so no attention row is empty (that would give NaN, which
+        would reach the real tokens through the zero-weight padded values).
+        """
+        if past_key_values is None or attention_mask is None:
+            return None
+        past = past_key_values.get_seq_length()
+        m = attention_mask.bool()
+        if m.shape[1] == T and past > 0:
+            m = torch.cat([m.new_ones(m.shape[0], past), m], dim=1)
+        m = m[:, -(past + T):]  # generate keeps the uncropped prompt's mask
+        if m.shape[1] != past + T:
+            raise ValueError(f"attention_mask covers {m.shape[1]} tokens, "
+                             f"the cache and input {past + T}")
+        if bool(m.all()):
+            return None
+        if not getattr(self.config, "rope_fp32_positions", False):
+            raise ValueError("padded batches need rope_fp32_positions=True")
+        positions = (m.long().cumsum(-1) - 1).clamp(min=0)[:, -T:]
+        q_pos = past + torch.arange(T, device=m.device)
+        k_pos = torch.arange(past + T, device=m.device)
+        causal = k_pos[None, :] <= q_pos[:, None]  # [T, past + T]
+        own = k_pos[None, :] == q_pos[:, None]
+        attn_mask = (causal[None] & m[:, None, :]) | own[None]
+        return PackedWindow(positions, None, attn_mask[:, None])
 
     def _forward(
         self,

@@ -85,7 +85,7 @@ def run_chat(model, tokenizer, args: argparse.Namespace):
         text = tokenizer.decode(new, skip_special_tokens=False)
         if not args.think:
             # The generation prompt prefilled the empty think block
-            text = "<think>\n\n</think>\n\n" + text
+            text = "<think>\n\n</think>" + text
         turn = parse_assistant(text)
         if turn["reasoning_content"]:
             print(f"[reasoning]\n{turn['reasoning_content']}\n")

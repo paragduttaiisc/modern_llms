@@ -26,6 +26,15 @@ turns on reasoning mode (the `<think>` block is removed before scoring):
         --apply-chat-template --tasks=ifeval,gsm8k_cot_zeroshot,humaneval_instruct \
         --num-fewshot=0 --gen-kwargs=max_gen_toks=1024 --think
 
+For speed, shard every task over several GPUs: `--gpus` starts one shard
+per GPU (every N-th document) and merges the per-sample metrics with
+lm-eval's own aggregation, which gives exactly the single-run numbers.
+Batched generation needs a checkpoint with `rope_fp32_positions` (left
+padding gets per-row RoPE positions; see `Model._padded_batch`):
+
+    python scripts/eval_harness.py --save-dir=... --apply-chat-template \
+        --tasks=ifeval --num-fewshot=0 --batch-size=16 --gpus=0,1,2,3,4,5,6,7
+
 Results are printed as a table and saved as JSON next to the checkpoint
 (`--output` to change). With `--wandb-run-name`, the group accuracies are
 also logged to that WandB run (resumed if it exists, created otherwise) as
@@ -52,16 +61,121 @@ from model import Model
 from utils import get_tokenizer
 
 
+def shard_samples(tasks: list[str], shard: int, n_shards: int,
+                  ) -> dict[str, list[int]]:
+    """Doc indices of this shard for every leaf task: every n-th document,
+    so each shard gets a similar mix of short and long prompts."""
+    from lm_eval.tasks import TaskManager
+    loaded = TaskManager().load(tasks)
+    return {name: list(range(shard, len(list(task.eval_docs)), n_shards))
+            for name, task in loaded["tasks"].items()}
+
+
+def run_sharded(args: argparse.Namespace, output: str) -> None:
+    """--gpus with several ids: one shard per GPU in subprocesses, then
+    the per-sample metrics are merged and aggregated as in one run."""
+    import subprocess
+    gpus = args.gpus.split(",")
+    shard_dir = output.removesuffix(".json") + "_shards"
+    os.makedirs(shard_dir, exist_ok=True)
+    argv = [a for a in sys.argv[1:]
+            if not a.startswith(("--gpus", "--output", "--wandb-run-name",
+                                 "--wandb-step"))]
+    procs, outs = [], []
+    for i, gpu in enumerate(gpus):
+        out = os.path.join(shard_dir, f"shard{i}of{len(gpus)}.json")
+        outs.append(out)
+        if os.path.exists(out):  # a rerun after a crash keeps finished shards
+            continue
+        cmd = [sys.executable, os.path.abspath(__file__), *argv,
+               f"--shard={i}/{len(gpus)}", f"--output={out}"]
+        env = dict(os.environ, CUDA_VISIBLE_DEVICES=gpu)
+        # The child process keeps its own handle to the log file
+        with open(os.path.join(shard_dir, f"shard{i}of{len(gpus)}.log"),
+                  "w") as log:
+            procs.append(subprocess.Popen(cmd, env=env, stdout=log,
+                                          stderr=subprocess.STDOUT))
+    print(f"Running {len(procs)} shards on GPUs {args.gpus}, logs in {shard_dir}")
+    if any(p.wait() for p in procs):
+        sys.exit(f"a shard failed, see the logs in {shard_dir}")
+    merge_shards(outs, output)
+
+
+def merge_shards(paths: list[str], output: str) -> dict:
+    """Merges shard JSONs (saved with --shard) into one result, using
+    lm-eval's own aggregation on the pooled per-sample metrics."""
+    from collections import defaultdict
+
+    from lm_eval.evaluator_utils import _process_results
+    from lm_eval.tasks import TaskManager
+    shards = []
+    for p in paths:
+        with open(p) as f:
+            shards.append(json.load(f))
+    loaded = TaskManager().load(shards[0]["eval_args"]["tasks"])
+    acc: dict[str, Any] = {name: {"task": task, "raw_metrics": defaultdict(list),
+                                  "logged_samples": []}
+                           for name, task in loaded["tasks"].items()}
+    for s in shards:
+        for name, rows in s["sample_metrics"].items():
+            for row in rows:
+                for metric in row["metrics"]:
+                    acc[name]["raw_metrics"][(metric, row["filter"])].append(
+                        row[metric])
+    merged: Any = _process_results(acc, loaded.get("groups"))._to_eval_results()
+    n = sum(len(r) for s in shards for r in s["sample_metrics"].values())
+    saved = {k: merged[k] for k in ("results", "groups", "group_subtasks")
+             if k in merged}
+    for k in ("n-shot", "config", "eval_args"):
+        if k in shards[0]:
+            saved[k] = shards[0][k]
+    saved["eval_args"] = {**saved["eval_args"], "shards": len(shards)}
+    with open(output, "w") as f:
+        json.dump(saved, f, indent=2, default=str)
+    print(make_table(merged))  # needs the versions etc. that aren't saved
+    if "groups" in merged:
+        print(make_table(merged, "groups"))
+    print(f"Merged {len(shards)} shards ({n} sample rows) into {output}")
+    return saved
+
+
 def main(args: argparse.Namespace) -> None:
+    output = args.output or os.path.join(
+        args.save_dir, f"lm_eval_{args.tasks.replace(',', '+')}"
+        f"_{args.num_fewshot}shot{'_chat' if args.apply_chat_template else ''}"
+        f"{'_think' if args.think else ''}{'_limit' if args.limit else ''}.json")
+    if args.gpus and len(args.gpus.split(",")) > 1:
+        run_sharded(args, output)
+        if args.wandb_run_name:
+            with open(output) as f:
+                log_metrics_to_wandb(result_metrics(json.load(f)),
+                                     args.wandb_run_name, args.wandb_step,
+                                     args.wandb_project, args.wandb_entity)
+        return
+    if args.gpus:
+        os.environ["CUDA_VISIBLE_DEVICES"] = args.gpus
+    samples = None
+    if args.shard:
+        if args.limit:
+            raise ValueError("--shard and --limit can't be combined")
+        i, n = map(int, args.shard.split("/"))
+        samples = shard_samples(args.tasks.split(","), i, n)
     device = "cuda" if torch.cuda.is_available() else "cpu"
     # bf16: the MoE grouped_mm path requires it
     model = Model.from_pretrained(args.save_dir, dtype=torch.bfloat16)
     model = model.to(device).eval()  # pyright: ignore[reportCallIssue, reportArgumentType]
     tokenizer = get_tokenizer()
     if args.apply_chat_template:
-        # Generation stops at the end of the assistant turn: lm-eval adds
-        # the tokenizer's EOS to every task's stop sequences
+        # Generation stops at the end of the assistant turn. lm-eval's own
+        # stop check only ends a batch once every row has stopped, and it
+        # decodes with skip_special_tokens, which drops <|im_end|> before
+        # cutting at stop strings: a row that finished early kept the text
+        # it generated after <|im_end|>. As an EOS in the generation config,
+        # <|im_end|> ends each row on its own (later tokens are padding).
         tokenizer.eos_token = "<|im_end|>"
+        model.generation_config.eos_token_id = [
+            tokenizer.convert_tokens_to_ids(t)
+            for t in ("<|im_end|>", "<|endoftext|>")]
     max_length = args.max_length or model.config.block_size
     print(f"Loaded {args.save_dir}: "
           f"{sum(p.numel() for p in model.parameters()) / 1e9:.2f}B params, "
@@ -72,13 +186,18 @@ def main(args: argparse.Namespace) -> None:
               batch_size=args.batch_size, max_length=max_length,
               device=device,
               enable_thinking=args.think if args.apply_chat_template else None,
-              think_end_token="</think>" if args.think else None)
+              # As a token id: decoding drops the special </think>, so the
+              # string form never matched and the reasoning was scored too
+              think_end_token=tokenizer.convert_tokens_to_ids("</think>")
+              if args.think else None)
     start = time.time()
     results: Any = cast(Any, lm_eval.simple_evaluate)(
         model=lm,
         tasks=args.tasks.split(","),
         num_fewshot=args.num_fewshot,
         limit=args.limit,
+        samples=samples,
+        log_samples=samples is not None,
         random_seed=args.seed,
         numpy_random_seed=args.seed,
         torch_random_seed=args.seed,
@@ -96,14 +215,17 @@ def main(args: argparse.Namespace) -> None:
         print(make_table(results, "groups"))
     print(f"Took {(time.time() - start) / 60:.1f} min")
 
-    output = args.output or os.path.join(
-        args.save_dir, f"lm_eval_{args.tasks.replace(',', '+')}"
-        f"_{args.num_fewshot}shot{'_chat' if args.apply_chat_template else ''}"
-        f"{'_think' if args.think else ''}{'_limit' if args.limit else ''}.json")
     saved = {k: results[k] for k in ("results", "groups", "group_subtasks",
                                      "n-shot", "config") if k in results}
     saved["eval_args"] = {"apply_chat_template": args.apply_chat_template,
-                          "think": args.think}
+                          "think": args.think, "tasks": args.tasks.split(",")}
+    if samples is not None:
+        # What merge_shards needs: each sample's metric values, per filter
+        saved["sample_metrics"] = {
+            name: [{"doc_id": r["doc_id"], "filter": r["filter"],
+                    "metrics": r["metrics"],
+                    **{m: r[m] for m in r["metrics"]}} for r in rows]
+            for name, rows in results["samples"].items()}
     with open(output, "w") as f:
         json.dump(saved, f, indent=2, default=str)
     print("Saved", output)
@@ -194,7 +316,10 @@ if __name__ == "__main__":
     parser.add_argument("--tasks", default="mmlu,mmlu_continuation", help="Comma-separated lm-eval tasks")
     parser.add_argument("--num-fewshot", type=int, default=5)
     parser.add_argument("--limit", type=float, default=None, help="Examples per task (or fraction if < 1), for quick tests")
-    parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--batch-size", type=int, default=4, help="Generative tasks with batch > 1 need a checkpoint with rope_fp32_positions (padded batches)")
+    parser.add_argument("--gpus", default=None, help="Comma-separated GPU ids. Several: one shard of every task per GPU (subprocesses), merged at the end into --output")
+    parser.add_argument("--shard", default=None, metavar="I/N", help="Evaluate only every N-th document from index I (set by --gpus; saves per-sample metrics for merging)")
+    parser.add_argument("--merge-shards", nargs="+", default=None, metavar="JSON", help="Instead of evaluating: merge these --shard outputs into --output")
     parser.add_argument("--max-length", type=int, default=None, help="Context cap (default: the model's block size)")
     parser.add_argument("--seed", type=int, default=1234)
     parser.add_argument("--output", default=None, help="JSON results path (default: in --save-dir)")
@@ -213,6 +338,10 @@ if __name__ == "__main__":
         if not cli.wandb_run_name:
             parser.error("--log-results needs --wandb-run-name")
         log_results(cli)
+    elif cli.merge_shards:
+        if not cli.output:
+            parser.error("--merge-shards needs --output")
+        merge_shards(cli.merge_shards, cli.output)
     elif not cli.save_dir:
         parser.error("--save-dir is required")
     else:

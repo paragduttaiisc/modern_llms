@@ -126,7 +126,10 @@ def render_text(messages: list[dict], tools: list | None = None,
     if add_generation_prompt:
         emit(f"{IM_START}assistant\n")
         if not enable_thinking:
-            emit(f"{THINK}\n\n{END_THINK}\n\n")
+            # The prefill stops at </think>: how the "\n\n" after it
+            # tokenizes depends on what follows (one token before a tool
+            # call, two before text), so the model writes it
+            emit(f"{THINK}\n\n{END_THINK}")
     return "".join(out), spans
 
 
@@ -233,5 +236,5 @@ CHAT_TEMPLATE = (
     "{% endif %}"
     "{% endfor %}"
     "{% if add_generation_prompt %}{{ '<|im_start|>assistant\n' }}"
-    "{% if not think %}{{ '<think>\n\n</think>\n\n' }}{% endif %}{% endif %}"
+    "{% if not think %}{{ '<think>\n\n</think>' }}{% endif %}{% endif %}"
 )
