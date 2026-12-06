@@ -1067,12 +1067,41 @@ class LLaVACoT:
                      "enable_thinking": True, "messages": msgs}, [jpg])
 
 
+OCR_PROMPTS = [
+    "Read all the text in the image.", "What does the text in this image say?",
+    "Transcribe the text in the image.", "Write out the text shown in the image.",
+    "Extract the text from this image.",
+]
+
+
+class SynthDoG:
+    """SynthDoG-en (the downloaded ~1/4 of its train split): synthetic
+    document renders -> their full text, a small OCR share of the mix."""
+
+    def chunks(self):
+        return sorted(glob.glob(f"{RAW}/synthdog-en/data/train-*.parquet"))
+
+    def convert(self, f, w: ShardWriter, rng):
+        import pyarrow.parquet as pq
+        for k, r in enumerate(pq.read_table(f).to_pylist()):
+            try:
+                text = json.loads(r["ground_truth"])["gt_parse"]["text_sequence"].strip()
+                jpg, _, _ = encode_image(r["image"]["bytes"])
+            except (TypeError, *BAD_DATA):
+                continue
+            if not text:
+                continue
+            w.write({"id": f"synthdog_{os.path.basename(f)[:11]}_{k}", "source": "synthdog",
+                     "task": "ocr", "images": [{"label": None}], "enable_thinking": False,
+                     "messages": [user(rng.choice(OCR_PROMPTS), 1), bot(text)]}, [jpg])
+
+
 SOURCES = {"recap558k": Recap558K, "refcoco": RefCOCO, "vg": VisualGenome, "sat": SAT,
            "pixmo_points": PixmoPoints, "cosmos_robovqa": CosmosRoboVQA,
            "sharerobot_afftraj": ShareRobotAffTraj, "sharerobot_planning": ShareRobotPlanning,
            "robopoint": RoboPoint, "onevision": OneVision,
            "m4_instruct": M4Instruct, "llava_video": LLaVAVideo,
-           "llava_cot": LLaVACoT}
+           "llava_cot": LLaVACoT, "synthdog": SynthDoG}
 
 
 # ------------------------------------------------------------------- runner

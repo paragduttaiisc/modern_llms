@@ -42,7 +42,10 @@ echo "val:   $VAL"
 COMMON=(--stage=2 --llm=$LLM --init-vlm=$INIT --train-sources="$TRAIN"
         --val-sources="$VAL" --text-manifest=data/SFT/manifest.json --text-frac=0.15
         --text-val-groups=chat,code,math,tools --text-val-windows=64
-        --fsdp --compile --batch-size=1 --grad-accum-steps=4 --max-images=40
+        # The text SFT fit at 8k without block checkpointing, but the trained
+        # encoders add a few GB per GPU (OOM at the logits in backward)
+        --fsdp --compile --activation-checkpointing
+        --batch-size=1 --grad-accum-steps=4 --max-images=40
         --muon-lr=2e-3 --adamw-lr=1e-4 --encoder-lr=2e-5
         --lr-shape=1-sqrt --final-lr-mult=0.001 --num-workers=6)
 
