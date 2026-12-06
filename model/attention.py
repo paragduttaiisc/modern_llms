@@ -199,8 +199,11 @@ class MultiHeadedLatentAttention(nn.Module):
         B, T, d = x.shape
         packed = position_ids is not None or attn_mask is not None
         if packed:
-            assert past_key_values is None,\
-                "position_ids / attn_mask are for training without a cache"
+            # With a cache only a dense mask over [cache + new] keys works:
+            # a padded generation batch (Model._padded_batch)
+            assert past_key_values is None or (
+                attn_mask is not None and not isinstance(attn_mask, BlockMask)),\
+                "with a KV cache, position_ids need a dense attn_mask"
             assert self.flash, "packed windows need F.scaled_dot_product_attention"
         n_heads = round(self.num_heads * frac)
         latent = round(self.kv_latent_dim * frac)
