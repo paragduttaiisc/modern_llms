@@ -633,14 +633,16 @@ STAGE3_SOURCES = [
     _re("agentinstruct", 20 * M),
     _re("hermes_json_agentic", 10 * M),
     _re("hermes_fc", 15 * M, "agent"),
-    # Text replay: chat, instruction following, math, safety (~120M)
+    # Text replay: chat, instruction following, math (~90M: OpenMathInstruct-2
+    # keeps its 70% think-mode share for boxed answers), safety (~185M)
     _re("smol_smol-magpie-ultra", 30 * M),
     _re("smol_smol-constraints", 10 * M),
     _re("tulu_persona_if", 10 * M),
     _re("tulu_wildchat", 10 * M),
     _re("smol_apigen-80k", 10 * M),
-    _re("openmath2", 15 * M),
-    _re("smol_numina-cot-100k", 10 * M),
+    _re("openmath2", 60 * M),
+    _re("smol_numina-cot-100k", 20 * M),
+    _re("tulu_persona_math", 10 * M),
     _re("tulu_wildjailbreak", 5 * M),
     _re("tulu_wildguard", 5 * M),
     _re("tulu_coconot", 3 * M),
@@ -740,8 +742,19 @@ EXTRA_EVAL_SETS = [
 
 # Stage 3 also removes BFCL's questions (the function-calling eval); its
 # function docs are left out, since they are public APIs that tool data
-# legitimately shares.
+# legitimately shares. Two BFCL live_irrelevance questions embed LangChain's
+# generic ReAct prompt, which ReAct-style agent data shares too (it flagged
+# 95% of Agent-FLAN ToolBench); that template's n-grams are not counted.
 BFCL = "gorilla-llm/Berkeley-Function-Calling-Leaderboard"
+REACT_TEMPLATE = (
+    "Answer the following questions as best you can. You have access to the "
+    "following tools: Use the following format: Question: the input question "
+    "you must answer Thought: you should always think about what to do Action: "
+    "the action to take, should be one of Action Input: the input to the action "
+    "Observation: the result of the action ... (this Thought/Action/Action "
+    "Input/Observation can repeat N times) Thought: I now know the final answer "
+    "Final Answer: the final answer to the original input question Begin! "
+    "Question: Thought:")
 
 
 def _bfcl_questions() -> list[str]:
@@ -776,7 +789,8 @@ def cmd_decon(args):
             print(f"{repo} {split}: {len(ds)} rows")
     if args.profile == "stage3":
         qs = _bfcl_questions()
-        k = [hq.ngram_keys(q) for q in qs]
+        boiler = hq.ngram_keys(REACT_TEMPLATE)
+        k = [np.setdiff1d(hq.ngram_keys(q), boiler) for q in qs]
         keys += k
         report[f"{BFCL}:questions"] = {
             "rows": len(qs), "ngrams": int(sum(len(x) for x in k))}
