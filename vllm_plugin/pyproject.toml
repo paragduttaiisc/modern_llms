@@ -1,0 +1,16 @@
+[project]
+name = "modern-vllm"
+version = "0.1.0"
+description = "vLLM plugin for this repo's MLA + MoE model (latent KV cache with QK-norm)"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.entry-points."vllm.general_plugins"]
+modern_vllm = "modern_vllm:register"
+
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["modern_vllm"]
