@@ -239,13 +239,15 @@ def main(args: argparse.Namespace) -> None:
 def result_metrics(results: dict) -> dict[str, float]:
     """WandB metrics of one saved result: `eval/<group or task>_<metric>`,
     with a `_chat` / `_think` suffix for chat-format runs. Also accepts the
-    JSON of scripts/long_context_eval.py."""
+    JSON of scripts/long_context_eval.py and of scripts/vlm/eval_vlm.py."""
     if "loss_by_position" in results:
         out = {f"eval/long_loss_{k}": v
                for k, v in results["loss_by_position"].items()}
         out.update({f"eval/passkey_{k}": v
                     for k, v in results["passkey"].items()})
         return out
+    if "vlm_metrics" in results:
+        return {f"eval/vlm_{k}": v for k, v in results["vlm_metrics"].items()}
     metrics: dict[str, float] = {}
     ea = results.get("eval_args", {})
     suffix = ("_chat" if ea.get("apply_chat_template") else "") \
