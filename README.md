@@ -531,6 +531,15 @@ Training logs the total loss and its parts (`lm_loss`, `mtp_loss`, `router_loss`
 - [x] Multi-token prediction with self-speculative decoding
 - [x] Matryoshka nested-width training with extraction of smaller models
 - [x] ZeRO-2 (FSDP2) with pure-bf16 weights, fp32 optimizer state and activation checkpointing
+- [x] QK-norm in MLA (stabilizes attention logits at scale)
+- [x] CUDA-graph decoding with a static latent cache, fused with `torch.compile`
+- [x] Continued pretraining (annealing) on a high-quality mix
+- [x] Long-context extension to 8k (RoPE base frequency + long-document mix)
+- [x] Packed sequences with per-conversation attention masks (FlexAttention) and RoPE positions
+- [x] **Supervised fine-tuning (SFT)**: chat, tool calling, code execution and hybrid `<think>` reasoning in one mixed stage, on packed conversations.
+- [x] Benchmarks through lm-eval (MMLU, IFEval, GSM8K, HumanEval, MBPP) and BFCL, sharded over GPUs
+- [x] **vLLM serving**: a vLLM plugin with PagedAttention, continuous batching and the MLA latent KV cache (QK-norm folded into the absorbed attention)
+- [x] **NVFP4 quantization**: weight-only (W4A16) and weights + activations (W4A4) checkpoints for vLLM on Blackwell GPUs (W4A16 also on Ampere via Marlin), with an accuracy simulation and an INT4 comparison
 
 </details>
 
@@ -548,12 +557,10 @@ Training logs the total loss and its parts (`lm_loss`, `mtp_loss`, `router_loss`
   - early exit for easy tokens,
   - few-loop drafts verified by full loops for self-speculative decoding.
 - [ ] **Engrams**: a learnable external key-value memory for retrieval beyond the context window.
-- [x] **Supervised fine-tuning (SFT)**: chat, tool calling, code execution and hybrid `<think>` reasoning in one mixed stage, on packed conversations.
 - [ ] **Preference optimization**: RLHF / DPO / GRPO.
 - [ ] **LoRA**: low-rank adapters for efficient fine-tuning.
 - [ ] **RAG**: retrieval from a vector database.
-- [ ] **vLLM serving**: PagedAttention and continuous batching.
-- [ ] **Quantization**: INT8 / INT4 / GGUF for consumer GPUs.
+- [ ] **More quantization formats**: GGUF for llama.cpp and MLX for Apple GPUs.
 
 </details>
 
