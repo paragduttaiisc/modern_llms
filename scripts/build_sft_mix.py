@@ -614,9 +614,9 @@ STAGE3_SOURCES = [
      "conv": conv_instruction_output, "min_test_score": 0.9, "quota": 70 * M},
     _re("tulu_tir", 40 * M),
     # Agentic: multi-turn tool use, when not to call, SWE and ReAct agents
-    # (~335M)
+    # (~330M available; the replayed tool sets are small)
     {"name": "toucan", "group": "agent", "repo": "Agent-Ark/Toucan-1.5M",
-     "files": ["SFT/*.parquet"], "conv": conv_toucan, "quota": 170 * M},
+     "files": ["SFT/*.parquet"], "conv": conv_toucan, "quota": 225 * M},  # all of it
     {"name": "when2call", "group": "agent", "repo": "nvidia/When2Call",
      "files": ["train/when2call_train_sft.jsonl"], "fmt": "jsonl",
      "conv": conv_when2call, "quota": 10 * M},
