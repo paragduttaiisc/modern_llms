@@ -2,11 +2,23 @@
 weight-only (W4A16) vs NVFP4 weights + activations (W4A4), on held-out SFT
 conversations per group.
 
-    python vllm_plugin/tests/sim_accuracy.py <ckpt> --data <SFT dir> [--n 64] [--int4]
+    python vllm_plugin/tests/sim_accuracy.py <ckpt> --data <SFT dir> [--n 64] [--int4] [--mxfp4]
+
+--fp8-kv adds an FP8 (E4M3) KV cache, alone and with NVFP4 W4A16: the
+cached MLA latent and rotated RoPE key are rounded to FP8 when written
+(FakeQuantCache), as vLLM would store them. "fp8kv_tensor" rounds the whole
+row with one scale of 1.0, like vLLM's default `kv_cache_dtype=fp8`;
+"fp8kv_tile" scales each 128-value tile of the latent by its own max and
+keeps the RoPE key in bf16 (DeepSeek's FP8 MLA cache layout). The model's
+key RMS (QK-norm) is then computed from the rounded latent.
 
 --int4 adds weight-only INT4 with groups of 128 (what GPTQ / AWQ checkpoints
 run with Marlin on GPUs without FP4): symmetric and asymmetric (zero point),
 each with plain rounding and with MSE-chosen clipping (modern_vllm/int4.py).
+
+--mxfp4 adds weight-only MXFP4 (MLX's other FP4 format, modern_vllm/mxfp4.py):
+"mxfp4" is what mx.quantize gives, "mxfp4_mse" picks each block's exponent
+by squared error, as `quantize_nvfp4.py --mxfp4` exports it.
 
 Per group and variant, over the loss tokens: mean NLL (and its change vs
 bf16), mean KL(bf16 || quantized) of the next-token distribution, and
@@ -31,6 +43,36 @@ from quantize_nvfp4 import (  # noqa: E402
     load_norms,
 )
 
+FP8_MAX = 448.0
+
+
+def fp8_round(x: torch.Tensor, scale: torch.Tensor | float) -> torch.Tensor:
+    """Quantize-dequantize to FP8 E4M3 with the given scale (saturating)."""
+    y = (x.float() / scale).clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn)
+    return (y.float() * scale).to(x.dtype)
+
+
+class FakeQuantCache:
+    """Stands in for the HF cache in a full (prefill) forward: nothing is
+    cached, but update() returns the new latent and RoPE key rounded the
+    way an FP8 KV cache would store them, so attention reads those."""
+
+    def __init__(self, kind: str, tile: int = 128):
+        self.kind, self.tile = kind, tile
+
+    def get_seq_length(self, layer_idx: int = 0) -> int:
+        return 0
+
+    def update(self, c: torch.Tensor, k_rope: torch.Tensor, layer_idx: int):
+        if self.kind == "tensor":
+            return fp8_round(c, 1.0), fp8_round(k_rope, 1.0)
+        L = c.shape[-1]
+        assert L % self.tile == 0, c.shape
+        ct = c.float().reshape(*c.shape[:-1], L // self.tile, self.tile)
+        scale = (ct.abs().amax(-1, keepdim=True) / FP8_MAX).clamp_min(1e-12)
+        return fp8_round(ct, scale).reshape(c.shape).to(c.dtype), k_rope
+
+
 GROUPS = ["chat", "code", "tools", "math", "agent", "safety"]
 # variant -> (QuantHooks mode, alternative weight set or None for NVFP4)
 NVFP4_VARIANTS = {"off": ("off", None), "w4a16": ("w4a16", None), "w4a4": ("w4a4", None)}
@@ -38,6 +80,7 @@ INT4_VARIANTS = {  # name -> (sym, mse)
     "int4_sym": (True, False), "int4_sym_mse": (True, True),
     "int4_asym": (False, False), "int4_asym_mse": (False, True),
 }
+MXFP4_VARIANTS = {"mxfp4": False, "mxfp4_mse": True}  # name -> mse
 
 
 @torch.no_grad()
@@ -53,10 +96,21 @@ def main() -> None:
                    help="weight block scales by squared error (default) or block max")
     p.add_argument("--norms", help="tuned norm gains (norm_tweak.py) for the NVFP4 variants")
     p.add_argument("--int4", action="store_true", help="also INT4 g128 weight-only variants")
+    p.add_argument("--fp8-kv", action="store_true", help="also FP8 KV cache variants")
+    p.add_argument("--mxfp4", action="store_true",
+                   help="also MXFP4 weight-only variants (MLX's format; modern_vllm/mxfp4.py)")
     args = p.parse_args()
-    variants: dict[str, tuple[str, str | None]] = dict(NVFP4_VARIANTS)
+    # variant -> (QuantHooks mode, INT4 weight set or None, FP8 KV kind or None)
+    variants: dict[str, tuple[str, str | None, str | None]] = {
+        k: (m, a, None) for k, (m, a) in NVFP4_VARIANTS.items()}
     if args.int4:
-        variants.update({k: ("w4a16", k) for k in INT4_VARIANTS})
+        variants.update({k: ("w4a16", k, None) for k in INT4_VARIANTS})
+    if args.mxfp4:
+        variants.update({k: ("w4a16", k, None) for k in MXFP4_VARIANTS})
+    if args.fp8_kv:
+        for kind in ("tensor", "tile"):
+            variants[f"fp8kv_{kind}"] = ("off", None, kind)
+        variants["w4a16_fp8kv_tile"] = ("w4a16", None, "tile")
 
     from model import Model
     model = Model.from_pretrained(args.ckpt, dtype=torch.bfloat16).cuda().eval()  # pyright: ignore[reportCallIssue]
@@ -80,6 +134,10 @@ def main() -> None:
         use(orig)  # INT4 never uses tuned norms
         for k, (sym, mse) in INT4_VARIANTS.items():
             hooks.quantize_int4(k, sym, mse)
+    if args.mxfp4:
+        use(orig)
+        for k, mse in MXFP4_VARIANTS.items():
+            hooks.quantize_mxfp4(k, mse)
     print(f"calibration: {n_tok} tokens, {time.time() - t0:.0f}s", flush=True)
 
     results = {}
@@ -92,10 +150,12 @@ def main() -> None:
             tgt = mask[1:].cuda()
             y = ids[1:][tgt]
             lp = {}
-            for v, (mode, alt) in variants.items():
+            for v, (mode, alt, kv) in variants.items():
                 use(tuned if mode != "off" and alt is None else orig)
                 hooks.mode, hooks.use_alt = mode, alt
-                lp[v] = model(ids[None]).logits[0, :-1][tgt].float().log_softmax(-1)
+                kw = {} if kv is None else {"past_key_values": FakeQuantCache(kv),
+                                            "use_cache": True}
+                lp[v] = model(ids[None], **kw).logits[0, :-1][tgt].float().log_softmax(-1)
             hooks.mode, hooks.use_alt = "off", None
             ref = lp["off"]
             top_ref = ref.argmax(-1)

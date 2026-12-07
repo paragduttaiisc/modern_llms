@@ -1,9 +1,10 @@
 """Make a vLLM model folder from a training checkpoint (model.Model).
 
-    python vllm_plugin/convert.py <checkpoint dir> <out dir> [--tokenizer tokenizer/]
+    python vllm_plugin/convert.py <checkpoint dir> <out dir> [--tokenizer tokenizer/] [--fp8-kv]
 
 Writes config.json (model type `modern_mla_moe`), generation_config.json
-and the tokenizer files, and symlinks model.safetensors: the plugin's
+and the tokenizer files, and symlinks model.safetensors (--fp8-kv: FP8 KV
+cache, modern_vllm/fp8_cache.py): the plugin's
 load_weights reads the training names directly. quantize_nvfp4.py uses
 the same functions but writes its own (quantized) model.safetensors.
 """
@@ -79,7 +80,10 @@ if __name__ == "__main__":
     p.add_argument("ckpt")
     p.add_argument("out")
     p.add_argument("--tokenizer", default=DEFAULT_TOKENIZER)
+    p.add_argument("--fp8-kv", action="store_true", help="FP8 KV cache")
     args = p.parse_args()
     cfg = build_config(args.ckpt)
+    if args.fp8_kv:
+        cfg["kv_cache_fp8"] = True
     write_folder(args.ckpt, args.out, cfg, args.tokenizer)
     print(json.dumps(cfg, indent=2))

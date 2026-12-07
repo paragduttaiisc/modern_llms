@@ -1,6 +1,7 @@
 """Quantize a training checkpoint (model.Model) to NVFP4 for the vLLM plugin.
 
     python vllm_plugin/quantize_nvfp4.py <ckpt> <out dir> --calib <shard prefix> [--a16]
+    python vllm_plugin/quantize_nvfp4.py <ckpt> <out dir> --mxfp4      # MXFP4 for MLX
 
 What is quantized (about 96% of the parameters): the attention q_proj,
 kv_down and output projection, and every expert's gate/up and down
@@ -25,6 +26,11 @@ model.safetensors holds the quantized tensors under the training names
 with compressed-tensors suffixes (`weight_packed`, `weight_scale`,
 `weight_global_scale`, `input_global_scale`), and a compressed-tensors
 `quantization_config` in config.json.
+
+`--mxfp4` writes MXFP4 weights instead (modern_vllm/mxfp4.py: E8M0 scale
+per 32 inputs, no global scale, MSE-chosen exponents unless --no-mse),
+the same tensors under the same names without `weight_global_scale`, for
+mlx_port/convert_mlx.py (vLLM doesn't load it).
 
 QuantHooks is also the accuracy simulation (tests/sim_accuracy.py): it
 runs the training model with the quantized weights dequantized on the fly
@@ -197,6 +203,21 @@ class QuantHooks:
                     [int4.qdq(w[e], group, sym, mse) for e in range(w.shape[0])])
         self.alt[name] = out
 
+    def quantize_mxfp4(self, name: str, mse: bool) -> None:
+        """MXFP4 (MLX's format, modern_vllm/mxfp4.py) quantize-dequantized
+        copies of the same weights, as alternative set `name`."""
+        from modern_vllm import mxfp4
+        out: dict[str, torch.Tensor] = {}
+        for i, blk in enumerate(self.model.layers):
+            for w_name in ATTN_WEIGHTS:
+                w = getattr(blk.sa_heads, w_name).weight.detach()
+                out[f"layers.{i}.sa_heads.{w_name}"] = mxfp4.qdq(w, mse)
+            for w_name in MOE_WEIGHTS:
+                w = getattr(blk.ffn, w_name).detach()
+                out[f"layers.{i}.ffn.{w_name}"] = torch.stack(
+                    [mxfp4.qdq(w[e], mse) for e in range(w.shape[0])])
+        self.alt[name] = out
+
     def set_activation_scales(self) -> None:
         self.act_gs = {k: nvfp4.global_scale_from_amax(v) for k, v in self.amax.items()}
 
@@ -268,6 +289,39 @@ def quantization_config(a16: bool) -> dict:
     }
 
 
+def export_mxfp4(model, mse: bool) -> dict[str, torch.Tensor]:
+    """Checkpoint tensors with the attention projections and experts in
+    MXFP4 (`weight_packed` codes and E8M0 `weight_scale` bytes, the NVFP4
+    export's names without a global scale), for mlx_port/convert_mlx.py."""
+    from modern_vllm import mxfp4
+    out: dict[str, torch.Tensor] = {}
+    for name, t in model.state_dict().items():
+        if name == "lm_head.weight":
+            continue
+        parts = name.split(".")
+        if (len(parts) == 5 and parts[2] == "sa_heads" and parts[3] in ATTN_WEIGHTS
+                and parts[4] == "weight"):
+            base = name.removesuffix(".weight")
+            out[base + ".weight_packed"], out[base + ".weight_scale"] = mxfp4.quantize(t, mse)
+        elif len(parts) == 4 and parts[2] == "ffn" and parts[3] in MOE_WEIGHTS:
+            q = [mxfp4.quantize(t[e], mse) for e in range(t.shape[0])]
+            out[name + "_packed"] = torch.stack([a for a, _ in q])
+            out[name + "_scale"] = torch.stack([b for _, b in q])
+        else:
+            out[name] = t
+    return {k: v.detach().contiguous().cpu() for k, v in out.items()}
+
+
+def mxfp4_quantization_config() -> dict:
+    return {"quant_method": "compressed-tensors", "format": "mxfp4-pack-quantized",
+            "quantization_status": "compressed",
+            "config_groups": {"group_0": {
+                "targets": ["Linear"], "format": "mxfp4-pack-quantized",
+                "weights": {"num_bits": 4, "type": "float", "strategy": "group",
+                            "group_size": 32, "symmetric": True, "dynamic": False}}},
+            "ignore": ["lm_head", "re:.*kv_b_proj$", "re:.*mlp\\.gate$"]}
+
+
 def export_tensors(hooks: QuantHooks, state: dict[str, torch.Tensor], a16: bool
                    ) -> dict[str, torch.Tensor]:
     """Checkpoint tensors: quantized ones replaced by their NVFP4 parts."""
@@ -313,8 +367,12 @@ def main() -> None:
     p.add_argument("--mse", action=argparse.BooleanOptionalAction, default=True,
                    help="weight block scales by squared error (default) or block max")
     p.add_argument("--tokenizer", default=DEFAULT_TOKENIZER)
+    p.add_argument("--fp8-kv", action="store_true",
+                   help="FP8 KV cache (modern_vllm/fp8_cache.py)")
+    p.add_argument("--mxfp4", action="store_true",
+                   help="MXFP4 weights for MLX (mlx_port/convert_mlx.py) instead of NVFP4")
     args = p.parse_args()
-    if not args.a16 and not args.calib:
+    if not args.a16 and not args.calib and not args.mxfp4:
         raise SystemExit("W4A4 needs --calib for the activation scales")
 
     from safetensors.torch import save_file
@@ -324,6 +382,15 @@ def main() -> None:
     model = Model.from_pretrained(args.ckpt, dtype=torch.bfloat16).cuda().eval()  # pyright: ignore[reportCallIssue]
     if args.norms:
         load_norms(model, args.norms)
+    if args.mxfp4:  # weight-only, no calibration; MLX export only
+        tensors = export_mxfp4(model, args.mse)
+        cfg["quantization_config"] = mxfp4_quantization_config()
+        write_folder(args.ckpt, args.out, cfg, args.tokenizer, link_weights=False)
+        save_file(tensors, os.path.join(args.out, "model.safetensors"),
+                  metadata={"format": "pt"})
+        size = os.path.getsize(os.path.join(args.out, "model.safetensors"))
+        print(f"wrote {args.out}: {len(tensors)} tensors, {size / 2**30:.2f} GiB")
+        return
     hooks = QuantHooks(model)
     t0 = time.time()
     if not args.a16:
@@ -333,6 +400,8 @@ def main() -> None:
     hooks.quantize_weights(store="cpu", mse=args.mse)
     tensors = export_tensors(hooks, model.state_dict(), args.a16)
     cfg["quantization_config"] = quantization_config(args.a16)
+    if args.fp8_kv:
+        cfg["kv_cache_fp8"] = True
     write_folder(args.ckpt, args.out, cfg, args.tokenizer, link_weights=False)
     save_file(tensors, os.path.join(args.out, "model.safetensors"),
               metadata={"format": "pt"})

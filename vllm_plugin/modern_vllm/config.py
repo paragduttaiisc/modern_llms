@@ -5,6 +5,9 @@ The names vLLM's MLA code reads are DeepSeek's: `kv_lora_rank`,
 the *cached* latent width, which is our latent (`latent_dim`) plus two bf16
 slots per head holding that head's key scale (see model.py), so vLLM sizes
 the cache rows as latent + scales + rope without knowing about them.
+
+`kv_cache_fp8` stores the latent in FP8 with a scale per 128 values
+(fp8_cache.py): 524 instead of 896 bytes per token and layer.
 """
 from transformers import PretrainedConfig
 
@@ -31,6 +34,7 @@ class ModernMLAConfig(PretrainedConfig):
         max_position_embeddings: int = 8192,
         rope_theta: float = 100000.0,
         tie_word_embeddings: bool = True,
+        kv_cache_fp8: bool = False,
         **kwargs,
     ):
         self.vocab_size = vocab_size
@@ -52,4 +56,5 @@ class ModernMLAConfig(PretrainedConfig):
         self.qk_norm_eps = qk_norm_eps
         self.max_position_embeddings = max_position_embeddings
         self.rope_theta = rope_theta
+        self.kv_cache_fp8 = kv_cache_fp8
         super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)

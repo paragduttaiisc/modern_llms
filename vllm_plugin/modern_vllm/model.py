@@ -12,8 +12,13 @@ made absorbable:
 kv_b_proj (vLLM's [k_nope | v] up-projection) has zero columns for the
 inv_s slots, so every other vLLM path sees exactly W_uk c and W_uv c.
 
+With `kv_cache_fp8` the latent is rounded to FP8 (a scale per 128 values)
+before anything uses it, and the cache stores packed FP8 rows
+(fp8_cache.py).
+
 Single GPU only for now (no tensor parallelism).
 """
+import dataclasses
 from collections.abc import Iterable
 
 import torch
@@ -38,6 +43,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.sequence import IntermediateTensors
 
+from . import fp8_cache
 from .backend import FlashAttnPrefill, KScaleMLABackend, KScaleMLAImpl
 from .config import ModernMLAConfig
 from .mla_kernel import patch_context_gather
@@ -68,6 +74,17 @@ def allow_mla_row_width(width: int) -> None:
             lambda cls, _s=(*sizes, width): list(_s))
 
 
+class PackedRowMLAAttention(MLAAttention):
+    """MLAAttention whose cache rows are `row_elems` wide (FP8 packed rows)
+    instead of kv_lora_rank + rope; everything else is unchanged."""
+
+    row_elems: int = 0
+
+    def get_kv_cache_spec(self, vllm_config: VllmConfig):
+        spec = super().get_kv_cache_spec(vllm_config)
+        return dataclasses.replace(spec, head_size=self.row_elems)  # pyright: ignore[reportArgumentType]
+
+
 class ModernMLA(nn.Module):
     def __init__(self, config: ModernMLAConfig, cache_config: CacheConfig | None,
                  quant_config: QuantizationConfig | None, prefix: str):
@@ -91,7 +108,9 @@ class ModernMLA(nn.Module):
                                        prefix=f"{prefix}.o_proj")
         self.q_norm = nn.Parameter(torch.ones(D), requires_grad=False)
         self.k_norm = nn.Parameter(torch.ones(D), requires_grad=False)
-        self.mla_attn = MLAAttention(
+        self.fp8 = fp8_cache.FP8_LAYOUT is not None
+        attn_cls = PackedRowMLAAttention if self.fp8 else MLAAttention
+        self.mla_attn = attn_cls(
             num_heads=H,
             scale=D ** -0.5,
             qk_nope_head_dim=self.N,
@@ -106,6 +125,9 @@ class ModernMLA(nn.Module):
             attn_backend=KScaleMLABackend,
             prefill_backend_cls=FlashAttnPrefill,
         )
+        if self.fp8:
+            assert fp8_cache.FP8_LAYOUT is not None
+            self.mla_attn.row_elems = fp8_cache.FP8_LAYOUT.row_elems  # pyright: ignore[reportAttributeAccessIssue]
 
     def forward(self, positions: torch.Tensor, x: torch.Tensor,
                 freqs: torch.Tensor) -> torch.Tensor:
@@ -113,6 +135,8 @@ class ModernMLA(nn.Module):
         H, D, R, N, L = self.H, self.D, self.R, self.N, self.L
         q = self.q_proj(x)[0].view(T, H, D)
         c, k_pe = self.kv_a_proj(x)[0].split([L, R], dim=-1)
+        if self.fp8:  # what the cache will hold; key scales and prefill use it too
+            c = fp8_cache.fp8_tile_qdq(c)
         q = torch.cat([q[..., :N], rope_interleaved(q[..., N:], positions, freqs)], -1)
         k_pe = rope_interleaved(k_pe, positions, freqs)  # [T, R]
 
@@ -222,6 +246,11 @@ class ModernForCausalLM(nn.Module):
         KScaleMLAImpl.latent_dim = config.latent_dim
         KScaleMLAImpl.qk_norm_eps = config.qk_norm_eps
         allow_mla_row_width(config.kv_lora_rank + config.qk_rope_head_dim)
+        fp8_cache.FP8_LAYOUT = fp8_cache.Fp8RowLayout(
+            config.latent_dim, config.num_attention_heads, config.qk_rope_head_dim,
+        ) if getattr(config, "kv_cache_fp8", False) else None
+        if fp8_cache.FP8_LAYOUT is not None:
+            allow_mla_row_width(fp8_cache.FP8_LAYOUT.row_elems)
         patch_context_gather()
         self.model = ModernModel(vllm_config=vllm_config, prefix="model")
         self.lm_head = ParallelLMHead(config.vocab_size, config.hidden_size,

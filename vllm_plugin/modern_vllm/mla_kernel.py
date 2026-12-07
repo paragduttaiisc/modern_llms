@@ -203,18 +203,28 @@ def gather_cache_torch(
     token_to_seq: torch.Tensor,  # [>= num_tokens]
     num_tokens: int,
     seq_starts: torch.Tensor | None,  # [seqs] first cached position to read
+    unpack=None,  # fp8_cache.Fp8RowLayout: src rows are packed FP8 rows
+    chunk: int = 4096,
 ) -> None:
     """Same result as vLLM's `gather_and_maybe_dequant_cache` for a 16-bit
     cache: dst[i] = the cached row of token i, i.e. position
     (i - cu_seq_lens[s]) + seq_starts[s] of sequence s = token_to_seq[i].
-    The CUDA op only supports row widths 320/512/576."""
-    seq = token_to_seq[:num_tokens].long()
-    pos = torch.arange(num_tokens, device=dst.device) - cu_seq_lens[seq].long()
-    if seq_starts is not None:
-        pos = pos + seq_starts[seq].long()
+    The CUDA op only supports row widths 320/512/576. With `unpack`, rows
+    are FP8-packed and written to dst as 16-bit rows, `chunk` tokens at a
+    time (bounded temporaries: vLLM's gather workspace can be large)."""
     bs = src_cache.shape[1]
-    blk = block_table[seq, pos // bs].long()
-    dst[:num_tokens] = src_cache[blk, pos % bs]
+    for t0 in range(0, num_tokens, chunk):
+        t1 = min(t0 + chunk, num_tokens)
+        seq = token_to_seq[t0:t1].long()
+        pos = torch.arange(t0, t1, device=dst.device) - cu_seq_lens[seq].long()
+        if seq_starts is not None:
+            pos = pos + seq_starts[seq].long()
+        blk = block_table[seq, pos // bs].long()
+        rows = src_cache[blk, pos % bs]
+        if unpack is not None:
+            from .fp8_cache import unpack_rows
+            rows = unpack_rows(rows, unpack)
+        dst[t0:t1] = rows
 
 
 def patch_context_gather() -> None:
@@ -228,6 +238,13 @@ def patch_context_gather() -> None:
 
     def gather(src_cache, dst, block_table, cu_seq_lens, token_to_seq,
                num_tokens, kv_cache_dtype, scale, seq_starts=None):
+        from . import fp8_cache
+        layout = fp8_cache.FP8_LAYOUT
+        if layout is not None:  # packed FP8 rows -> 16-bit rows
+            assert src_cache.shape[-1] == layout.row_elems, src_cache.shape
+            gather_cache_torch(src_cache, dst, block_table, cu_seq_lens, token_to_seq,
+                               num_tokens, seq_starts, unpack=layout)
+            return None
         if src_cache.shape[-1] in _NATIVE_GATHER_WIDTHS:
             return native(src_cache, dst, block_table, cu_seq_lens, token_to_seq,
                           num_tokens, kv_cache_dtype, scale, seq_starts)

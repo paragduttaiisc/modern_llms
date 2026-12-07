@@ -9,6 +9,9 @@ tokens and for chunked-prefill context read back from the cache alike.
 Decode (MQA over the latent cache, `forward_mqa`): vLLM's Triton path with
 `mla_kernel.mla_decode_kscale`, which reads each cached token's per-head
 key scale.
+
+With the FP8 KV cache (`fp8_layout` set, fp8_cache.py) rows are packed:
+the cache write, decode kernel and context gather use that file's versions.
 """
 from typing import ClassVar
 
@@ -28,6 +31,7 @@ from vllm.v1.worker.workspace import (
     is_workspace_manager_initialized,
 )
 
+from . import fp8_cache
 from .mla_kernel import mla_decode_kscale
 
 
@@ -45,12 +49,25 @@ class KScaleMLAImpl(TritonMLAImpl):
         assert self.decode_sliding_window is None
         assert self.latent_dim + 2 * self.num_heads == self.kv_lora_rank
 
+    def do_kv_cache_update(self, kv_c_normed, k_pe, kv_cache, slot_mapping,
+                           kv_cache_dtype, k_scale, skip_scale=False) -> None:
+        layout = fp8_cache.FP8_LAYOUT
+        if layout is None:
+            return super().do_kv_cache_update(  # type: ignore[misc]
+                kv_c_normed, k_pe, kv_cache, slot_mapping, kv_cache_dtype, k_scale,
+                skip_scale)
+        fp8_cache.pack_fp8_rows(kv_c_normed, k_pe.squeeze(1), kv_cache, slot_mapping,
+                                layout)
+
     def _concat_k_nope_k_pe(
             self, k_nope: torch.Tensor, k_pe: torch.Tensor) -> torch.Tensor:
-        k = super()._concat_k_nope_k_pe(k_nope, k_pe)
-        kf = k.float()
-        return (kf * torch.rsqrt(
-            kf.square().mean(-1, keepdim=True) + self.qk_norm_eps)).to(k.dtype)
+        k = super()._concat_k_nope_k_pe(k_nope, k_pe)  # a new tensor
+        # 1/RMS per key in fp32 without fp32 copies of k (chunked-prefill
+        # context can be hundreds of MiB of keys); the in-place multiply
+        # computes in fp32 and rounds once
+        ms = torch.linalg.vector_norm(k, dim=-1, keepdim=True, dtype=torch.float32)
+        inv = torch.rsqrt(ms.square_().div_(k.shape[-1]).add_(self.qk_norm_eps))
+        return k.mul_(inv)
 
     def forward_mqa(self, q, kv_c_and_k_pe_cache, attn_metadata, layer):
         assert kv_c_and_k_pe_cache.numel() > 0
@@ -88,6 +105,11 @@ class KScaleMLAImpl(TritonMLAImpl):
             else:
                 seq_lens = seq_lens.repeat_interleave(query_len)
 
+        if fp8_cache.FP8_LAYOUT is not None:
+            fp8_cache.mla_decode_fp8(
+                q, kv_c_and_k_pe_cache, o, lse, block_table, seq_lens, attn_logits,
+                num_kv_splits, self.scale, self.kv_lora_rank, fp8_cache.FP8_LAYOUT)
+            return o, lse
         mla_decode_kscale(
             q, kv_cache, o, lse, block_table, seq_lens, attn_logits,
             num_kv_splits, self.scale, kv_cache.size(1), self.kv_lora_rank,
