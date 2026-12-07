@@ -248,6 +248,10 @@ def result_metrics(results: dict) -> dict[str, float]:
         return out
     if "vlm_metrics" in results:
         return {f"eval/vlm_{k}": v for k, v in results["vlm_metrics"].items()}
+    if "bfcl_metrics" in results:  # scripts/eval_bfcl.py
+        sfx = "_think" if results.get("think") else ""
+        return {f"eval/bfcl_{k}{sfx}": v
+                for k, v in results["bfcl_metrics"].items()}
     metrics: dict[str, float] = {}
     ea = results.get("eval_args", {})
     suffix = ("_chat" if ea.get("apply_chat_template") else "") \
