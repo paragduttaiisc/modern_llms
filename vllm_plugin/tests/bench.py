@@ -39,6 +39,10 @@ def main():
     p.add_argument("--vllm-dir", required=True)
     p.add_argument("--out-len", type=int, default=512)
     p.add_argument("--skip-hf", action="store_true")
+    p.add_argument("--gpu-mem", type=float, default=0.85)
+    p.add_argument("--max-num-seqs", type=int, default=256)
+    p.add_argument("--ns", default="1,16,64,256,512", help="batch sizes to time")
+    p.add_argument("--skip-grpo", action="store_true")
     args = p.parse_args()
 
     from transformers import AutoTokenizer
@@ -49,10 +53,11 @@ def main():
     from vllm import LLM, SamplingParams
     from vllm.inputs import TokensPrompt
     llm = LLM(model=args.vllm_dir, dtype="bfloat16", max_model_len=8192,
-              gpu_memory_utilization=0.85, enable_prefix_caching=True)
+              gpu_memory_utilization=args.gpu_mem, enable_prefix_caching=True,
+              max_num_seqs=args.max_num_seqs)
     sp = SamplingParams(temperature=1.0, max_tokens=args.out_len, ignore_eos=True, seed=0)
     llm.generate([TokensPrompt(prompt_token_ids=base[0])], sp)  # warm-up
-    for n in (1, 16, 64, 256, 512):
+    for n in map(int, args.ns.split(",")):
         prompts = [TokensPrompt(prompt_token_ids=base[i % len(base)]) for i in range(n)]
         torch.cuda.synchronize()
         t0 = time.time()
@@ -62,6 +67,9 @@ def main():
         results[f"vllm_n{n}"] = {"out_tok_per_s": round(ntok / dt), "seconds": round(dt, 2)}
         print(json.dumps({f"vllm n={n}": results[f"vllm_n{n}"]}), flush=True)
     # GRPO-style: 64 prompts x 8 samples each (shared prompt prefix cache)
+    if args.skip_grpo:
+        print(json.dumps(results))
+        return
     sp8 = SamplingParams(n=8, temperature=1.0, max_tokens=args.out_len, ignore_eos=True,
                          seed=0)
     prompts = [TokensPrompt(prompt_token_ids=base[i % len(base)]) for i in range(64)]

@@ -262,7 +262,7 @@ class ModernForCausalLM(nn.Module):
         def experts_param(i: int, suffix: str) -> tuple[str, nn.Parameter]:
             pre = f"model.layers.{i}.mlp.experts."
             (hit,) = [(n, p) for n, p in params.items()
-                      if n.startswith(pre) and n.endswith(suffix)]
+                      if n.startswith(pre) and n.endswith("." + suffix)]
             return hit
 
         k_up: dict[int, torch.Tensor] = {}
@@ -270,13 +270,21 @@ class ModernForCausalLM(nn.Module):
         simple = {
             "rms_norm1.weight": "input_layernorm.weight",
             "rms_norm2.weight": "post_attention_layernorm.weight",
-            "sa_heads.q_proj.weight": "self_attn.q_proj.weight",
-            "sa_heads.kv_down.weight": "self_attn.kv_a_proj.weight",
-            "sa_heads.proj.weight": "self_attn.o_proj.weight",
             "sa_heads.q_norm.weight": "self_attn.q_norm",
             "sa_heads.k_norm.weight": "self_attn.k_norm",
             "ffn.router.weight": "mlp.gate.weight",
         }
+        # Attention projections: bf16 `.weight`, or the NVFP4 parts written
+        # by quantize_nvfp4.py (compressed-tensors names)
+        for src, dst in (("q_proj", "q_proj"), ("kv_down", "kv_a_proj"),
+                         ("proj", "o_proj")):
+            for suffix in ("weight", "weight_packed", "weight_scale",
+                           "weight_global_scale", "input_global_scale"):
+                simple[f"sa_heads.{src}.{suffix}"] = f"self_attn.{dst}.{suffix}"
+        # MoE experts: training [E, out, in] stacks are vLLM's w13 / w2 as
+        # they are (w13 rows = [gate | up]); NVFP4 parts keep that layout.
+        # Per-expert global scales [E] go to vLLM's [E, 2] (gate, up) for w13.
+        moe_prefix = {"ffn.gate_up_": "w13_", "ffn.down_": "w2_"}
         for name, w in weights:
             if name == "tok_emb_table.weight":
                 put("model.embed_tokens.weight", w)
@@ -297,12 +305,12 @@ class ModernForCausalLM(nn.Module):
                     k_up[i] = w
                 elif rest == "sa_heads.v_up.weight":
                     v_up[i] = w
-                elif rest == "ffn.gate_up_weight":  # [E, gate H | up H, C]
-                    n, p = experts_param(i, "w13_weight")
-                    p.data.copy_(w)
-                    loaded.add(n)
-                elif rest == "ffn.down_weight":  # [E, C, H]
-                    n, p = experts_param(i, "w2_weight")
+                elif any(rest.startswith(m) for m in moe_prefix):
+                    src = next(m for m in moe_prefix if rest.startswith(m))
+                    n, p = experts_param(i, moe_prefix[src] + rest[len(src):])
+                    if w.dim() == 1 and p.dim() == 2:  # [E] -> [E, shards]
+                        w = w[:, None].expand(p.shape)
+                    assert w.shape == p.shape, (name, tuple(w.shape), tuple(p.shape))
                     p.data.copy_(w)
                     loaded.add(n)
                 else:
