@@ -100,18 +100,26 @@ class VLMDataset(IterableDataset):
         p64: probability of 64 tokens (instead of 144) for 1-2 image samples.
         max_images: cap on images per window (encoder memory).
         seed: base seed; add the resume step to reshuffle on restarts.
+        exclude: JSON file with {"ids": [...]}: sample ids to skip, e.g. the
+            training samples whose image matches a benchmark image
+            (scripts/vlm/image_overlap.py --blocklist).
     """
 
     def __init__(self, sources: list[tuple[str, float]], tokenizer, block_size: int,
                  train: bool = True, p64: float = 0.3, max_images: int = 48,
                  shuffle_buffer: int = 2000, seed: int = 0,
-                 text_manifest: str | None = None, text_frac: float = 0.0) -> None:
+                 text_manifest: str | None = None, text_frac: float = 0.0,
+                 exclude: str | None = None) -> None:
         self.sources = []
         for pattern, weight in sources:
             shards = sorted(glob.glob(pattern))
             if not shards:
                 raise FileNotFoundError(pattern)
             self.sources.append((shards, weight))
+        self.exclude: set[str] = set()
+        if exclude:
+            with open(exclude) as f:
+                self.exclude = set(json.load(f)["ids"])
         self.tok = tokenizer
         self.window = block_size + 1
         self.train, self.p64, self.max_images = train, p64, max_images
@@ -146,6 +154,8 @@ class VLMDataset(IterableDataset):
             k = 0
             for path in mine:
                 for item in iter_tar(path):
+                    if item[0].get("id") in self.exclude:
+                        continue
                     if self.train or k % n == sid:
                         yield item
                     k += 1
@@ -172,7 +182,7 @@ class VLMDataset(IterableDataset):
         """-> (ids, mask, crops, tokens per image) or None if unusable."""
         n_img = len(jpgs)
         n_tok = 64 if n_img > 2 or rng.random() < self.p64 else 144
-        text, spans = render_text(to_chat(meta["messages"], n_tok),
+        text, spans = render_text(to_chat(meta["messages"], n_tok), meta.get("tools"),
                                   enable_thinking=meta.get("enable_thinking", False))
         enc = self.tok(text, add_special_tokens=False, return_offsets_mapping=True)
         ids = enc["input_ids"]

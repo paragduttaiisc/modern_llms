@@ -359,6 +359,121 @@ def conv_prompt_response(row, src):
                          {"role": "assistant", "content": row["response"]}]}
 
 
+# ---------------------------------------------- stage 3 (code and agentic)
+
+
+def conv_sharegpt(row, src):
+    """ShareGPT `conversations` (from/value), e.g. KodCode."""
+    return {"messages": [{"role": SHAREGPT_ROLES[t["from"]],
+                          "content": t["value"]} for t in row["conversations"]]}
+
+
+def conv_instruction_output(row, src):
+    """OpenCoder opc-sft-stage2 (`instruction`/`output`) and
+    OpenCodeInstruct (`input`/`output`, kept only when its own unit tests
+    mostly pass: `average_test_score` >= `min_test_score`)."""
+    if "min_test_score" in src and \
+            (row.get("average_test_score") or 0) < src["min_test_score"]:
+        return None
+    q = row.get("instruction") or row.get("input")
+    return {"messages": [{"role": "user", "content": q},
+                         {"role": "assistant", "content": row["output"]}]}
+
+
+def _openai_tools(tools) -> list[dict] | None:
+    """[{"type": "function", "function": {...}}] -> [{name, description,
+    parameters}] (the format the rest of the mix uses)."""
+    if isinstance(tools, str):
+        tools = _json_or_none(tools)
+    if not isinstance(tools, list):
+        return None
+    out = []
+    for t in tools:
+        t = _json_or_none(t) if isinstance(t, str) else t
+        if not isinstance(t, dict):
+            return None
+        out.append(t.get("function", t))
+    return out
+
+
+def conv_toucan(row, src):
+    """Toucan (MCP tool use): roles user / assistant / tool_call (a Python
+    dict literal whose `arguments` is a JSON string) / tool_response. A call
+    joins the assistant turn just before it when that turn has no call."""
+    tools = _openai_tools(row["tools"])
+    msgs = _json_or_none(row["messages"])
+    if not tools or not isinstance(msgs, list):
+        return None
+    out = []
+    for m in msgs:
+        role, c = m["role"], m.get("content") or ""
+        if role == "tool_call":
+            call = ast.literal_eval(c) if isinstance(c, str) else c
+            args = call.get("arguments")
+            if isinstance(args, str):
+                args = _json_or_none(args)
+            if not isinstance(args, dict) or not call.get("name"):
+                return None
+            call = {"name": call["name"], "arguments": args}
+            if out and out[-1]["role"] == "assistant":
+                out[-1].setdefault("tool_calls", []).append(call)
+            else:
+                out.append({"role": "assistant", "content": "",
+                            "tool_calls": [call]})
+        elif role == "tool_response":
+            out.append({"role": "tool", "content": _text(c)})
+        elif role in ("user", "assistant", "system"):
+            out.append({"role": role, "content": _text(c)})
+        else:
+            return None
+    return {"messages": out, "tools": tools}
+
+
+def conv_when2call(row, src):
+    """When2Call SFT: tools offered, the right answer is to ask for missing
+    details or say no tool fits (no calls in this split)."""
+    tools = _openai_tools(row["tools"])
+    return {"messages": _msgs(row["messages"]), "tools": tools or None}
+
+
+def conv_swe_agent(row, src):
+    """nebius SWE-agent trajectories (resolved only). Kept as plain chat:
+    the system prompt describes the command interface. Each `ai` turn in
+    the data ends with a copy of the observation that follows it; that copy
+    is cut off."""
+    if not row.get("target"):
+        return None
+    tr = row["trajectory"]
+    out = []
+    for k, t in enumerate(tr):
+        if t["role"] == "system":
+            out.append({"role": "system", "content": t["system_prompt"]})
+        elif t["role"] == "user":
+            out.append({"role": "user", "content": t["text"]})
+        elif t["role"] == "ai":
+            text = t["text"]
+            nxt = tr[k + 1]["text"] if k + 1 < len(tr) \
+                and tr[k + 1]["role"] == "user" else None
+            if nxt and text.endswith(nxt):
+                text = text[: -len(nxt)].rstrip()
+            out.append({"role": "assistant", "content": text})
+        else:
+            return None
+    return {"messages": out}
+
+
+def conv_agent_flan(row, src):
+    """Agent-FLAN (ToolBench parts): ReAct-style chat; `loss: False` turns
+    are in-context examples."""
+    out = []
+    for m in row["conversation"]:
+        x = {"role": m["role"], "content": m["content"]}
+        if m["role"] == "assistant" and m.get("loss") is False:
+            x["train"] = False
+        out.append(x)
+    return {"messages": out}
+
+
 # ------------------------------------------------------------------ sources
 
 SMOL = "HuggingFaceTB/smoltalk"
@@ -461,6 +576,80 @@ SOURCES = [
 ]
 BY_NAME = {s["name"]: s for s in SOURCES}
 
+
+def _re(name: str, quota: float, group: str | None = None) -> dict:
+    """A text SFT source replayed in stage 3 with its own quota. Same name,
+    so its conv/ and tok/ files can be linked from the text SFT build."""
+    s = {**BY_NAME[name], "quota": quota}
+    if group:
+        s["group"] = group
+    return s
+
+
+OPC = "OpenCoder-LLM/opc-sft-stage2"
+FLAN = "internlm/Agent-FLAN"
+
+# Stage 3 (`--profile stage3`): the text side of the VLM's stage 3 SFT,
+# weighted to code and agentic use. Its windows are the VLM trainer's text
+# windows (`--text-manifest`); the robotics and vision side are WebDataset
+# shards (scripts/vlm/convert_vlm.py).
+STAGE3_SOURCES = [
+    # Code (~455M)
+    {"name": "kodcode", "group": "code", "repo": "KodCode/KodCode-V1-SFT-4o",
+     "files": ["data/train-*.parquet"], "conv": conv_sharegpt, "quota": 160 * M},
+    {"name": "opc_package", "group": "code", "repo": OPC,
+     "files": ["package_instruct/*.parquet"], "conv": conv_instruction_output,
+     "quota": 100 * M},
+    {"name": "opc_evol", "group": "code", "repo": OPC,
+     "files": ["evol_instruct/*.parquet"], "conv": conv_instruction_output,
+     "quota": 50 * M},
+    {"name": "opc_edu", "group": "code", "repo": OPC,
+     "files": ["educational_instruct/*.parquet"],
+     "conv": conv_instruction_output, "quota": 20 * M},
+    {"name": "opc_mceval", "group": "code", "repo": OPC,
+     "files": ["mceval_instruct/*.parquet"], "conv": conv_instruction_output,
+     "quota": 15 * M},
+    {"name": "opencodeinstruct", "group": "code", "repo": "nvidia/OpenCodeInstruct",
+     "files": [f"data/train-{i:05d}-of-00050.parquet" for i in range(8)],
+     "conv": conv_instruction_output, "min_test_score": 0.9, "quota": 70 * M},
+    _re("tulu_tir", 40 * M),
+    # Agentic: multi-turn tool use, when not to call, SWE and ReAct agents
+    # (~335M)
+    {"name": "toucan", "group": "agent", "repo": "Agent-Ark/Toucan-1.5M",
+     "files": ["SFT/*.parquet"], "conv": conv_toucan, "quota": 170 * M},
+    {"name": "when2call", "group": "agent", "repo": "nvidia/When2Call",
+     "files": ["train/when2call_train_sft.jsonl"], "fmt": "jsonl",
+     "conv": conv_when2call, "quota": 10 * M},
+    {"name": "swe_agent", "group": "agent",
+     "repo": "nebius/SWE-agent-trajectories", "files": ["data/*.parquet"],
+     "conv": conv_swe_agent, "quota": 40 * M},
+    {"name": "flan_toolbench", "group": "agent", "repo": FLAN,
+     "files": ["data/toolbench_tflan_60p_r10r5u7.jsonl",
+               "data/toolbench_react_10p.jsonl",
+               "data/toolbench_negative.jsonl"], "fmt": "jsonl",
+     "conv": conv_agent_flan, "quota": 30 * M},
+    _re("toolace", 40 * M, "agent"),
+    _re("apigen_mt", 15 * M, "agent"),
+    _re("agentinstruct", 20 * M),
+    _re("hermes_json_agentic", 10 * M),
+    _re("hermes_fc", 15 * M, "agent"),
+    # Text replay: chat, instruction following, math, safety (~120M)
+    _re("smol_smol-magpie-ultra", 30 * M),
+    _re("smol_smol-constraints", 10 * M),
+    _re("tulu_persona_if", 10 * M),
+    _re("tulu_wildchat", 10 * M),
+    _re("smol_apigen-80k", 10 * M),
+    _re("openmath2", 15 * M),
+    _re("smol_numina-cot-100k", 10 * M),
+    _re("tulu_wildjailbreak", 5 * M),
+    _re("tulu_wildguard", 5 * M),
+    _re("tulu_coconot", 3 * M),
+    _re("synth_no_tool", 5 * M),
+    _re("synth_injection", 5 * M),
+]
+BY_NAME.update({s["name"]: s for s in STAGE3_SOURCES})
+PROFILES = {"sft": SOURCES, "stage3": STAGE3_SOURCES}
+
 # The assistant claiming another model's identity or maker
 IDENTITY = re.compile(
     r"\b(I am|I'm|my name is|I was (?:developed|created|trained|built|made)"
@@ -549,6 +738,27 @@ EXTRA_EVAL_SETS = [
 ]
 
 
+# Stage 3 also removes BFCL's questions (the function-calling eval); its
+# function docs are left out, since they are public APIs that tool data
+# legitimately shares.
+BFCL = "gorilla-llm/Berkeley-Function-Calling-Leaderboard"
+
+
+def _bfcl_questions() -> list[str]:
+    from huggingface_hub import HfApi, hf_hub_download
+    out = []
+    for f in HfApi().list_repo_files(BFCL, repo_type="dataset"):
+        if not (f.startswith("BFCL_v3_") and f.endswith(".json")):
+            continue
+        with open(hf_hub_download(BFCL, f, repo_type="dataset")) as fh:
+            for line in fh:
+                q = json.loads(line).get("question") or []
+                turns = [m for t in q for m in (t if isinstance(t, list) else [t])]
+                out.append(" ".join(m.get("content") or "" for m in turns
+                                    if isinstance(m, dict)))
+    return out
+
+
 def cmd_decon(args):
     from datasets import load_dataset
     out = Path(args.out)
@@ -564,6 +774,13 @@ def cmd_decon(args):
             report[f"{repo}:{config}:{split}"] = {
                 "rows": len(ds), "ngrams": int(sum(len(x) for x in k))}
             print(f"{repo} {split}: {len(ds)} rows")
+    if args.profile == "stage3":
+        qs = _bfcl_questions()
+        k = [hq.ngram_keys(q) for q in qs]
+        keys += k
+        report[f"{BFCL}:questions"] = {
+            "rows": len(qs), "ngrams": int(sum(len(x) for x in k))}
+        print(f"{BFCL}: {len(qs)} questions")
     all_keys = np.unique(np.concatenate(keys))
     np.save(out / "decon_ngrams.npy", all_keys)
     (out / "decon_report.json").write_text(json.dumps(report, indent=1))
@@ -893,7 +1110,8 @@ def cmd_pack(args):
 
 
 def _selected(args):
-    return [s for s in SOURCES if not args.only or s["name"] in args.only]
+    return [s for s in PROFILES[args.profile]
+            if not args.only or s["name"] in args.only]
 
 
 def main():
@@ -902,6 +1120,9 @@ def main():
     p.add_argument("stage", choices=["download", "decon", "convert", "synth",
                                      "tokenize", "pack"])
     p.add_argument("--out", required=True)
+    p.add_argument("--profile", choices=sorted(PROFILES), default="sft",
+                   help="source list: the text SFT mix or the VLM's stage 3 "
+                        "text side")
     p.add_argument("--decon-from", default="/data3/parag/llm_hq/build")
     p.add_argument("--only", nargs="*", default=None,
                    help="restrict to these source names")

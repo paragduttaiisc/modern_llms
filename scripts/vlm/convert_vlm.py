@@ -1096,12 +1096,244 @@ class SynthDoG:
                      "messages": [user(rng.choice(OCR_PROMPTS), 1), bot(text)]}, [jpg])
 
 
+# ------------------------------------------------------- stage 3: robotics
+
+MC_SUFFIX = "Answer with the option's letter from the given choices directly."
+
+
+class Robo2VLM:
+    """Robo2VLM-1: multiple-choice VQA on real robot frames from Open
+    X-Embodiment (scene, spatial, goal, interaction questions). `split`
+    "train" uses the downloaded subset of the train files; "test" (6.7k) is
+    held out for task accuracy. Answers are the option letter."""
+
+    def __init__(self, split: str = "train"):
+        self.split = split
+
+    def chunks(self):
+        return sorted(glob.glob(f"{RAW}/Robo2VLM-1/data/{self.split}-*.parquet"))
+
+    def convert(self, f, w: ShardWriter, rng):
+        import ast
+
+        import pyarrow.parquet as pq
+        for r in pq.read_table(f).to_pylist():
+            ch = r["choices"]
+            if isinstance(ch, str):
+                ch = ast.literal_eval(ch)
+            try:
+                jpg, _, _ = encode_image(r["image"]["bytes"])
+                ans = "ABCDEFGH"[int(r["correct_answer"])]
+            except (TypeError, IndexError, *BAD_DATA):
+                continue
+            q = clean(r["question"]) + "\n" + "\n".join(
+                f"{'ABCDEFGH'[i]}. {clean(str(c))}" for i, c in enumerate(ch)) + "\n" + MC_SUFFIX
+            w.write({"id": f"robo2vlm_{r['id']}", "source": "robo2vlm",
+                     "task": r["id"].split("_")[0], "images": [{"label": None}],
+                     "enable_thinking": False, "answer": ans,
+                     "messages": [user(q, 1), bot(ans)]}, [jpg])
+
+
+class RoboRefIt:
+    """RoboRefIt: referring expressions in cluttered robot scenes (often
+    phrased as requests, "pass me the glue stick") -> box (70%) or a point
+    at the box centre (30%). `split` train, or testA/testB (held out; box
+    only)."""
+
+    def __init__(self, split: str = "train"):
+        self.split = split
+
+    def chunks(self):
+        return sorted(glob.glob(f"{RAW}/RoboRefIt/data/{self.split}-*.parquet"))
+
+    def convert(self, f, w: ShardWriter, rng):
+        import pyarrow.parquet as pq
+        cols = ["sample_id", "image", "expression", "bbox"]
+        for r in pq.read_table(f, columns=cols).to_pylist():
+            try:
+                jpg, W, H = encode_image(r["image"]["bytes"])
+            except (TypeError, *BAD_DATA):
+                continue
+            x1, y1, x2, y2 = r["bbox"]
+            if not (x2 > x1 and y2 > y1):
+                continue
+            exp = clean(r["expression"])
+            box = [g(x1, W), g(y1, H), g(x2, W), g(y2, H)]
+            if self.split != "train" or rng.random() < 0.7:
+                q = f'Give the bounding box of the object this request refers to: "{exp}"'
+                a = f'<box x1="{box[0]}" y1="{box[1]}" x2="{box[2]}" y2="{box[3]}"></box>'
+            else:
+                q = f'Point to the object this request refers to: "{exp}"'
+                a = f'<point x="{(box[0] + box[2]) // 2}" y="{(box[1] + box[3]) // 2}"></point>'
+            w.write({"id": f"roborefit_{r['sample_id']}", "source": "roborefit",
+                     "task": "grounding", "images": [{"label": None}],
+                     "enable_thinking": False, "box": box,
+                     "messages": [user(q, 1), bot(a)]}, [jpg])
+
+
+def _held_out(key: str, n_mod: int = 14) -> bool:
+    return int(hashlib.md5(key.encode()).hexdigest(), 16) % n_mod == 0
+
+
+class ERQA:
+    """RoboBrain 2.0's ERQA-style training subset (7k embodied-reasoning
+    questions). Every 14th sample by id hash (~500) is held out (`split`
+    "val")."""
+
+    def __init__(self, split: str = "train"):
+        self.split = split
+
+    def chunks(self):
+        return [0]
+
+    def convert(self, _, w: ShardWriter, rng):
+        base = f"{RAW}/RoboBrain2.0-ERQA-Train-Data-Subset"
+        for r in load_json(f"{base}/ERQA_data_7k.json"):
+            if _held_out(str(r["id"])) != (self.split == "val"):
+                continue
+            paths = r["image"] if isinstance(r["image"], list) else [r["image"]]
+            try:
+                jpgs = [encode_image(read_bytes(f"{base}/image/{p}"))[0] for p in paths]
+            except BAD_DATA:
+                continue
+            msgs = llava_messages(r["conversations"], len(jpgs))
+            if msgs is None:
+                continue
+            w.write({"id": f"erqa_{r['id']}", "source": "erqa", "task": "embodied_qa",
+                     "images": [{"label": None}] * len(jpgs), "enable_thinking": False,
+                     "messages": msgs}, jpgs)
+
+
+ROBOT_TOOLS = [
+    {"name": "execute_action", "description": (
+        "Carry out one manipulation step with the robot arm, described as a "
+        "short imperative phrase (e.g. \"grasp the cup\")."),
+     "parameters": {"type": "object", "properties": {
+         "action": {"type": "string", "description": "The step to perform."}},
+         "required": ["action"]}},
+    {"name": "point_to", "description": (
+        "Mark one or more image locations for the robot to act on, as [x, y] "
+        "pairs on a 0-1000 grid relative to the image (x right, y down)."),
+     "parameters": {"type": "object", "properties": {
+         "points": {"type": "array", "items": {"type": "array", "items": {
+             "type": "integer"}}, "description": "[[x, y], ...]"}},
+         "required": ["points"]}},
+    {"name": "grasp_region", "description": (
+        "Act on the object inside a box [x1, y1, x2, y2] (0-1000 grid)."),
+     "parameters": {"type": "object", "properties": {
+         "box": {"type": "array", "items": {"type": "integer"}}},
+         "required": ["box"]}},
+    {"name": "follow_trajectory", "description": (
+        "Move the end effector through image waypoints [[x, y], ...] (0-1000 "
+        "grid), in order."),
+     "parameters": {"type": "object", "properties": {
+         "points": {"type": "array", "items": {"type": "array", "items": {
+             "type": "integer"}}}}, "required": ["points"]}},
+]
+# Stage 2 held these shards out (data/VLM/val on Mriya); they give the
+# tool-call val split
+STAGE2_VAL_SHARDS = {"sharerobot_planning-00001-000.tar", "robopoint-00040-000.tar",
+                     "sharerobot_afftraj-00010-000.tar"}
+_STEP = re.compile(r'\d+-"([^"]+)"')
+_XY = re.compile(r'x\d*="(\d+)"\s+y\d*="(\d+)"')
+_BOX = re.compile(r'x1="(\d+)"\s+y1="(\d+)"\s+x2="(\d+)"\s+y2="(\d+)"')
+PLAN_TASKS = {"planning_task", "planning_with_context_task", "generative_affordance_task",
+              "planning_remaining_steps_task"}
+_FORMAT_TAIL = re.compile(r"\s*(Answer with (a box|points|a point|a sequence of points)\.|"
+                          r"Give a bounding box\.|Give its 2D trajectory as points\.)\s*$")
+
+
+def robot_tool_calls(meta: dict) -> list[dict] | None:
+    """The ground-truth answer of a ShareRobot / RoboPoint sample as robot
+    tool calls, or None when it is not an action (yes/no, descriptions)."""
+    ans = meta["messages"][1]["content"].strip()
+    src, task = meta["source"], meta.get("task")
+    if src == "sharerobot_planning" and task in PLAN_TASKS:
+        steps = _STEP.findall(ans) if task == "planning_remaining_steps_task" \
+            else [ans.strip().strip('"')]
+        steps = [s.strip() for s in steps if s.strip()]
+        return [{"name": "execute_action", "arguments": {"action": s}}
+                for s in steps] or None
+    if src == "robopoint":
+        pts = [[int(x), int(y)] for x, y in _XY.findall(ans)]
+        return [{"name": "point_to", "arguments": {"points": pts}}] if pts else None
+    if src == "sharerobot_afftraj":
+        b = _BOX.search(ans) if ans.startswith("<box") else None
+        if b:
+            return [{"name": "grasp_region",
+                     "arguments": {"box": [int(v) for v in b.groups()]}}]
+        pts = [[int(x), int(y)] for x, y in _XY.findall(ans)]
+        return [{"name": "follow_trajectory", "arguments": {"points": pts}}] if pts else None
+    return None
+
+
+def iter_shard(path: str):
+    """(json, [jpg bytes]) per sample of a converted shard (as vlm/data.py)."""
+    with tarfile.open(path) as tar:
+        key, meta, imgs = None, None, {}
+        for ti in tar:
+            k, rest = ti.name.split(".", 1)
+            if k != key:
+                if meta is not None:
+                    yield meta, [imgs[i] for i in range(len(imgs))]
+                key, meta, imgs = k, None, {}
+            data = tar.extractfile(ti).read()  # pyright: ignore[reportOptionalMemberAccess]
+            if rest == "json":
+                meta = json.loads(data)
+            else:
+                imgs[int(rest.split(".")[0])] = data
+        if meta is not None:
+            yield meta, [imgs[i] for i in range(len(imgs))]
+
+
+ROBOT_TOOL_P = {"sharerobot_planning": 0.4, "robopoint": 0.3, "sharerobot_afftraj": 1.0}
+
+
+class RobotTools:
+    """ShareRobot planning / affordance / trajectory and RoboPoint answers
+    re-posed as robot tool calls (ROBOT_TOOLS offered in the system prompt),
+    from the converted shards. The calls equal the ground truth, so they can
+    be checked exactly (and serve as RL rewards later). Planning samples are
+    taken with probability 0.4, RoboPoint 0.3, affordance/trajectory all.
+    `split` "val" converts all of the shards stage 2 held out."""
+
+    def __init__(self, split: str = "train"):
+        self.split = split
+
+    def chunks(self):
+        return [f for src in ROBOT_TOOL_P for f in sorted(glob.glob(f"{OUT}/{src}/*.tar"))
+                if (os.path.basename(f) in STAGE2_VAL_SHARDS) == (self.split == "val")]
+
+    def convert(self, f, w: ShardWriter, rng):
+        for meta, jpgs in iter_shard(f):
+            if self.split == "train" and rng.random() > ROBOT_TOOL_P[meta["source"]]:
+                continue
+            calls = robot_tool_calls(meta)
+            if not calls:
+                continue
+            parts = [dict(p) for p in meta["messages"][0]["content"]]
+            if parts[-1]["type"] == "text":  # the format instruction no longer applies
+                parts[-1]["text"] = _FORMAT_TAIL.sub("", parts[-1]["text"]).strip() \
+                    or parts[-1]["text"]
+            w.write({**meta, "id": f"tools_{meta['id']}", "source": "robot_tools",
+                     "orig_source": meta["source"], "tools": ROBOT_TOOLS,
+                     "messages": [{"role": "user", "content": parts},
+                                  {"role": "assistant", "content": "", "tool_calls": calls}]},
+                    jpgs)
+
+
 SOURCES = {"recap558k": Recap558K, "refcoco": RefCOCO, "vg": VisualGenome, "sat": SAT,
            "pixmo_points": PixmoPoints, "cosmos_robovqa": CosmosRoboVQA,
            "sharerobot_afftraj": ShareRobotAffTraj, "sharerobot_planning": ShareRobotPlanning,
            "robopoint": RoboPoint, "onevision": OneVision,
            "m4_instruct": M4Instruct, "llava_video": LLaVAVideo,
-           "llava_cot": LLaVACoT, "synthdog": SynthDoG}
+           "llava_cot": LLaVACoT, "synthdog": SynthDoG,
+           # stage 3 (the *_val / *_test sources are held out for task accuracy)
+           "robo2vlm": Robo2VLM, "robo2vlm_test": lambda: Robo2VLM("test"),
+           "roborefit": RoboRefIt, "roborefit_testA": lambda: RoboRefIt("testA"),
+           "roborefit_testB": lambda: RoboRefIt("testB"),
+           "erqa": ERQA, "erqa_val": lambda: ERQA("val"),
+           "robot_tools": RobotTools, "robot_tools_val": lambda: RobotTools("val")}
 
 
 # ------------------------------------------------------------------- runner

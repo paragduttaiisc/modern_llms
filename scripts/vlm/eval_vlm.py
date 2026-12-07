@@ -5,7 +5,8 @@ and our scorers are a few lines each. Prompts follow the LLaVA conventions,
 and grounding/pointing prompts use the formats the model was trained on
 (0-1000 grid `<box>` / `<point(s)>` tags, see scripts/vlm/convert_vlm.py).
 
-Tasks (data in `--bench-dir`, downloaded parquet/jsonl from the HF hub):
+Tasks (data in `--bench-dir`, downloaded parquet/jsonl from the HF hub; held-out
+shards in data/VLM/val):
   - `mmmu` (MMMU val, 900), `mmbench` (MMBench en dev, 4.3k; plain accuracy,
     not CircularEval), `scienceqa` (ScienceQA-IMG test, 2k), `cvbench`
     (CV-Bench 2D + 3D, 2.6k): multiple choice, scored by the answer letter.
@@ -16,6 +17,14 @@ Tasks (data in `--bench-dir`, downloaded parquet/jsonl from the HF hub):
     -> box, accuracy at IoU >= 0.5.
   - `where2place` (100): free-space pointing, the share of predicted points
     inside the target mask (RoboPoint's metric).
+  - Robotics: `erqa` (400, MCQ), `embspatial` (EmbSpatial-Bench, 3.6k, MCQ),
+    `robospatial` (RoboSpatial-Home, 350: yes/no, and points in free space
+    scored by the mask).
+  - Held-out task accuracy from converted shards in data/VLM/val
+    (`_shard_task`): `robovqa_val` and `sharerobot_planning_val` (stage 2
+    val shards; token F1 and exact match), `robo2vlm_test` (letter),
+    `roborefit_testA/B` (IoU >= 0.5), `erqa_val` (F1/EM) and
+    `robot_tools_val` (tool calls: `name_acc` and argument accuracy).
 
 Every image is squashed to a 384x384 crop, as in training, so documents and
 charts are read at low resolution.
@@ -51,7 +60,7 @@ import string
 import subprocess
 import sys
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 sys.path.insert(0, os.getcwd())
 
@@ -234,6 +243,76 @@ def load_where2place(d):
                "group": r.get("category", "")}
 
 
+def load_erqa(d):
+    """ERQA (Google's embodied reasoning QA, 400): multiple choice with the
+    choices inside the question; images first, in order."""
+    for r in _rows(f"{d}/ERQA/data/test-*.parquet"):
+        imgs = [_img(x) for x in r["images"]]
+        q = r["question"].strip() + "\n" + MC_SUFFIX
+        n = len(re.findall(r"(?:^|\s)([A-H])\.\s", r["question"]))
+        yield {"id": r["question_id"], "images": imgs, "text": q, "kind": "mc",
+               "answer": r["answer"].strip(), "options": ["x"] * max(n, 4),
+               "group": r.get("question_type", "")}
+
+
+def load_robospatial(d):
+    """RoboSpatial-Home (350): spatial configuration and compatibility
+    (yes/no) and context (points in free space, scored by the mask)."""
+    for i, r in enumerate(_rows(f"{d}/RoboSpatial-Home/data/*.parquet")):
+        img, cat = _img(r["img"]), r["category"]
+        k = f"{cat}_{i}"
+        if cat == "context":
+            q = ROBOPOINT_FORMAT_RE.sub("", r["question"]).strip() + " Answer with points."
+            yield {"id": k, "images": [img], "text": q, "kind": "points",
+                   "mask": _img(r["mask"]), "group": cat}
+        else:
+            yield {"id": k, "images": [img], "text": r["question"], "kind": "yesno",
+                   "answer": r["answer"].strip().lower(), "group": cat}
+
+
+def load_embspatial(d):
+    """EmbSpatial-Bench (3.6k): egocentric spatial relations, 4 options."""
+    for r in _rows(f"{d}/EmbSpatial-Bench/data/test-*.parquet"):
+        opts = r["answer_options"]
+        opts = ast.literal_eval(opts) if isinstance(opts, str) else opts
+        yield {"id": str(r["question_id"]), "images": [_img(r["image"])],
+               "text": _mc_text(r["question"], opts), "kind": "mc",
+               "answer": LETTERS[int(r["answer"])], "options": opts,
+               "group": r.get("relation", "")}
+
+
+VAL_DIR = "data/VLM/val"
+
+
+def _shard_task(src: str, kind: str):
+    """Held-out converted shards (data/VLM/val/<src>, made by convert_vlm.py
+    and held out of training): the user turn and images as trained, scored
+    against the reference answer. Kinds: mc (letter), box (IoU >= 0.5),
+    tools (robot tool calls), text (token F1 and exact match)."""
+    def load(d):
+        from vlm.data import iter_tar
+        val = os.path.join(os.path.dirname(os.path.abspath(d)), "val") \
+            if not os.path.isdir(VAL_DIR) else VAL_DIR
+        for f in sorted(glob.glob(f"{val}/{src}/*.tar")):
+            for meta, jpgs in iter_tar(f):
+                ref = meta["messages"][1]
+                ex = {"id": meta["id"], "images": jpgs, "kind": kind,
+                      "messages": [meta["messages"][0]], "tools": meta.get("tools"),
+                      "group": meta.get("task") or ""}
+                if kind == "mc":
+                    ex.update(answer=meta.get("answer") or ref["content"].strip()[:1],
+                              options=["x"] * 8)
+                elif kind == "box":
+                    ex["box"] = meta["box"]
+                elif kind == "tools":
+                    ex["calls"] = ref.get("tool_calls") or []
+                    ex["group"] = meta.get("orig_source", "")
+                else:
+                    ex["answer"] = ref["content"]
+                yield ex
+    return load
+
+
 TASKS = {
     "mmmu": (load_mmmu, 32), "mmbench": (load_mmbench, 8),
     "scienceqa": (load_scienceqa, 8), "cvbench": (load_cvbench, 8),
@@ -243,6 +322,17 @@ TASKS = {
     "refcoco_val": (_refcoco("val"), 64), "refcoco_testA": (_refcoco("testA"), 64),
     "refcoco_testB": (_refcoco("testB"), 64),
     "where2place": (load_where2place, 160),
+    # Robotics benchmarks
+    "erqa": (load_erqa, 16), "robospatial": (load_robospatial, 160),
+    "embspatial": (load_embspatial, 8),
+    # Held-out task accuracy (stage 2 val shards and stage 3 held-out sets)
+    "robovqa_val": (_shard_task("cosmos_robovqa", "text"), 128),
+    "sharerobot_planning_val": (_shard_task("sharerobot_planning", "text"), 64),
+    "robo2vlm_test": (_shard_task("robo2vlm_test", "mc"), 8),
+    "roborefit_testA": (_shard_task("roborefit_testA", "box"), 64),
+    "roborefit_testB": (_shard_task("roborefit_testB", "box"), 64),
+    "erqa_val": (_shard_task("erqa_val", "text"), 64),
+    "robot_tools_val": (_shard_task("robot_tools_val", "tools"), 256),
 }
 
 
@@ -360,21 +450,90 @@ def parse_points(pred: str) -> list[tuple[float, float]]:
     return list(zip(xs, ys))
 
 
-def points_in_mask(pred: str, mask_path: str) -> float:
+def points_in_mask(pred: str, mask) -> float:
+    """Share of predicted points (0-1000 grid) inside the mask (a path or
+    encoded image bytes)."""
     import numpy as np
     from PIL import Image
     pts = parse_points(pred)
     if not pts:
         return 0.0
-    m = np.asarray(Image.open(mask_path).convert("L")) > 127
+    src = io.BytesIO(mask) if isinstance(mask, bytes) else mask
+    m = np.asarray(Image.open(src).convert("L")) > 127
     h, w = m.shape
     inside = [m[min(h - 1, int(y / 1000 * h)), min(w - 1, int(x / 1000 * w))]
               for x, y in pts]
     return float(np.mean(inside))
 
 
+def token_f1(pred: str, ref: str) -> float:
+    p, r = norm(pred).split(), norm(ref).split()
+    common = sum((Counter(p) & Counter(r)).values())
+    if not p or not r or not common:
+        return float(p == r)
+    prec, rec = common / len(p), common / len(r)
+    return 2 * prec * rec / (prec + rec)
+
+
+_TOOL_CALL = re.compile(r"<\|tool_start\|>(.*?)<\|tool_end\|>", re.DOTALL)
+
+
+def parse_tool_calls(pred: str) -> list[dict]:
+    out = []
+    for c in _TOOL_CALL.findall(pred):
+        try:
+            j = json.loads(c)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(j, dict):
+            out.append(j)
+    return out
+
+
+def _near(pts, ref, r: float = 60.0) -> float:
+    """Share of predicted points within r (0-1000 grid) of a reference point."""
+    if not pts:
+        return 0.0
+    ok = [any((x - a) ** 2 + (y - b) ** 2 <= r * r for a, b in ref) for x, y in pts]
+    return sum(ok) / len(ok)
+
+
+def tool_score(pred: str, ref: list[dict]) -> dict:
+    """Robot tool calls vs the reference: `name_acc` (same tool names in
+    order) and `acc`: execute_action sequences match exactly (normalized
+    text); grasp_region IoU >= 0.5; point_to / follow_trajectory: share of
+    points within 60 (of 1000) of a reference point."""
+    calls = parse_tool_calls(pred)
+    names_ok = [c.get("name") for c in calls] == [c["name"] for c in ref]
+    out = {"name_acc": float(names_ok), "acc": 0.0}
+    if not names_ok or not ref:
+        return out
+    kind = ref[0]["name"]
+    args = [c.get("arguments") or {} for c in calls]
+    try:
+        if kind == "execute_action":
+            out["acc"] = float(all(norm(str(a.get("action", ""))) == norm(r["arguments"]["action"])
+                                   for a, r in zip(args, ref)))
+        elif kind == "grasp_region":
+            out["acc"] = float(iou([float(v) for v in args[0]["box"]],
+                                   [float(v) for v in ref[0]["arguments"]["box"]]) >= 0.5)
+        else:
+            out["acc"] = _near([tuple(map(float, p)) for p in args[0]["points"]],
+                               [tuple(p) for p in ref[0]["arguments"]["points"]])
+    except (KeyError, TypeError, ValueError, IndexError):
+        out["acc"] = 0.0
+    return out
+
+
 def score(ex: dict, pred: str) -> dict:
     k = ex["kind"]
+    if k == "yesno":
+        return {"acc": float(norm(pred).startswith(ex["answer"]))}
+    if k == "text":
+        return {"f1": token_f1(pred, ex["answer"]),
+                "em": float(norm(pred) == norm(ex["answer"]))}
+    if k == "tools":
+        return tool_score(pred, ex["calls"])
     if k == "mc":
         return {"acc": float(mc_letter(pred, ex["options"]) == ex["answer"])}
     if k == "open":
@@ -425,11 +584,16 @@ def aggregate(task: str, recs: list[dict]) -> dict[str, float]:
             out["pope_clean_acc"] = sum(r["pred_yes"] == r["gt_yes"] for r in clean) / len(clean)
             out["pope_clean_n"] = float(len(clean))
         return out
-    key = "anls" if task == "docvqa" else "acc"
+    key = "anls" if task == "docvqa" else "f1" if "f1" in recs[0] else "acc"
+    if "em" in recs[0]:
+        out[f"{task}_em"] = sum(r["em"] for r in recs) / len(recs)
+    if "name_acc" in recs[0]:
+        out[f"{task}_name_acc"] = sum(r["name_acc"] for r in recs) / len(recs)
     out[f"{task}_{key}"] = sum(r[key] for r in recs) / len(recs)
     if task == "ocrbench":
         out["ocrbench_score"] = sum(r["acc"] for r in recs)
-    if task in ("chartqa", "cvbench", "where2place"):
+    if task in ("chartqa", "cvbench", "where2place", "erqa", "robospatial", "embspatial",
+                "robo2vlm_test", "sharerobot_planning_val", "robot_tools_val"):
         by = defaultdict(list)
         for r in recs:
             by[r["group"].split("_")[0] if task == "cvbench" else r["group"]].append(r[key])
@@ -464,7 +628,8 @@ def run_shard(args, shard: int, n_shards: int, path: str) -> None:
             t0 = time.time()
             for b in range(0, len(exs), args.batch_size):
                 batch = exs[b:b + args.batch_size]
-                items = [(_user(ex["text"], len(ex["images"])), ex["images"]) for ex in batch]
+                items = [(ex.get("messages") or _user(ex["text"], len(ex["images"])),
+                          ex["images"], ex.get("tools")) for ex in batch]
                 with torch.autocast("cuda", dtype=torch.bfloat16):
                     preds = generate(vlm, tok, items, max_new_tokens=max_new)
                 for ex, pred in zip(batch, preds):

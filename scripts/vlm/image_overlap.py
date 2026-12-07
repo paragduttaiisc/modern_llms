@@ -16,7 +16,7 @@ Two stages per training image:
 Near-constant images (fewer than 8 or more than 56 dHash bits set: blank
 pages, flat colours) are never matched.
 
-Writes `<bench>/image_overlap.json`: per task, the ids of the examples
+Writes `<bench>/image_overlap.json` (`--output`): per task, the ids of the examples
 with a matched image and match counts by training source.
 `eval_vlm.py` then reports `<task>_clean_<metric>` on the other examples.
 
@@ -86,12 +86,16 @@ def describe(data: bytes) -> tuple[int, float] | None:
     return None if h is None else (h, ar)
 
 
-def shard_matches(path: str) -> tuple[str, int, list[int]]:
-    """-> (source, images read, benchmark indices matched, once per image)."""
-    n, hits = 0, []
+def shard_matches(path: str) -> tuple[str, int, list[tuple[int, str]]]:
+    """-> (source, images read, [(benchmark index, training sample id)]),
+    once per matching training image."""
+    n, hits, sid = 0, [], ""
     try:
         with tarfile.open(path) as tar:
             for ti in tar:
+                if ti.name.endswith(".json"):  # comes before its images
+                    sid = json.loads(tar.extractfile(ti).read())["id"]  # pyright: ignore[reportOptionalMemberAccess]
+                    continue
                 if not ti.name.endswith(".jpg"):
                     continue
                 data = tar.extractfile(ti).read()  # pyright: ignore[reportOptionalMemberAccess]
@@ -108,7 +112,7 @@ def shard_matches(path: str) -> tuple[str, int, list[int]]:
                          and abs(ar / _AR[i] - 1) < 0.03]
                 if cands:
                     t = thumb(data)
-                    hits += [i for i in cands if corr(t, _THUMB[i]) >= MIN_CORR]
+                    hits += [(i, sid) for i in cands if corr(t, _THUMB[i]) >= MIN_CORR]
     except (tarfile.TarError, OSError) as e:
         print(f"skip {path}: {e}", flush=True)
     return path.split("/")[-2], n, hits
@@ -122,6 +126,13 @@ def main():
     p.add_argument("--workers", type=int, default=64)
     p.add_argument("--max-dist", type=int, default=4)
     p.add_argument("--tasks", default=None, help="comma-separated (default: all)")
+    p.add_argument("--output", default=None,
+                   help="per-task overlap JSON (default <bench-dir>/image_overlap.json)")
+    p.add_argument("--blocklist", default=None,
+                   help="also write the ids of the matching training samples here "
+                        "(train_vlm.py --exclude-samples)")
+    p.add_argument("--sources", default=None,
+                   help="comma-separated training sources to scan (default: all)")
     args = p.parse_args()
     _MAX_DIST = args.max_dist
 
@@ -159,15 +170,18 @@ def main():
             _INDEX[b][key].append(i)
 
     paths = [f for f in sorted(glob.glob(f"{args.shards}/*/*.tar"))
-             if f.split("/")[-2] not in SKIP_SOURCES]
+             if f.split("/")[-2] not in SKIP_SOURCES
+             and (not args.sources or f.split("/")[-2] in args.sources.split(","))]
     print(f"{len(paths)} training shards", flush=True)
     matched: dict[int, Counter] = defaultdict(Counter)
     n_train = Counter()
+    block: dict[str, str] = {}  # training sample id -> its source
     with Pool(args.workers) as pool:
         for k, (src, n, hits) in enumerate(pool.imap_unordered(shard_matches, paths)):
             n_train[src] += n
-            for i in hits:
+            for i, sid in hits:
                 matched[i][src] += 1
+                block[sid] = src
             if k % 100 == 0:
                 print(f"{k}/{len(paths)} shards, {len(matched)} benchmark images matched",
                       flush=True)
@@ -186,7 +200,13 @@ def main():
         print(f"{task:15s} {len(ids):6d} examples ({n_hit} unique images) use a "
               f"training image; by source {dict(by_src.most_common(4))}")
     out["_train_images"] = dict(n_train)
-    with open(f"{args.bench_dir}/image_overlap.json", "w") as f:
+    if args.blocklist:
+        with open(args.blocklist, "w") as f:
+            json.dump({"ids": sorted(block), "by_source": Counter(block.values()),
+                       "tasks": tasks}, f)
+        print(f"blocklist: {len(block)} training samples "
+              f"{dict(Counter(block.values()).most_common())}")
+    with open(args.output or f"{args.bench_dir}/image_overlap.json", "w") as f:
         json.dump(out, f, indent=1)
 
 

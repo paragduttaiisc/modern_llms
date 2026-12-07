@@ -133,7 +133,8 @@ def main(args):
     trainset = VLMDataset(parse_sources(args.train_sources), tokenizer, args.block_size,
                           train=True, p64=args.p64, max_images=args.max_images,
                           seed=args.seed + resume_iter,
-                          text_manifest=args.text_manifest, text_frac=args.text_frac)
+                          text_manifest=args.text_manifest, text_frac=args.text_frac,
+                          exclude=args.exclude_samples)
     evalsets = {}
     if args.val_sources:
         for name, pattern in parse_named(args.val_sources).items():
@@ -223,6 +224,9 @@ if __name__ == "__main__":
     p.add_argument("--dino", default="data/VLM/encoders/dinov2-with-registers-large")
     p.add_argument("--init-vlm", default=None, help="Checkpoint dir with vlm_trainable.safetensors to start from")
     p.add_argument("--train-sources", required=True, help='"glob:weight,..." of .tar shards')
+    p.add_argument("--exclude-samples", default=None,
+                   help="JSON {\"ids\": [...]} of training sample ids to skip (the "
+                        "benchmark-image blocklist from scripts/vlm/image_overlap.py)")
     p.add_argument("--val-sources", default=None,
                    help='Held-out .tar shards: "glob" or "name=glob,name=glob" (eval_<name>_loss each)')
     p.add_argument("--text-manifest", default="data/SFT/manifest.json",

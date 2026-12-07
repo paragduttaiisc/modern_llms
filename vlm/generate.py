@@ -5,7 +5,8 @@
   `vlm_trainable.safetensors` over them (stage 2: every weight; stage 1:
   projector and markers). The tied `lm_head.weight` may be absent; any other
   missing trained key is an error only when the checkpoint is stage 2.
-- `generate(vlm, tok, items)`: each item is `(messages, images)` in the
+- `generate(vlm, tok, items)`: each item is `(messages, images)` or
+  `(messages, images, tools)` (tools offered in the system prompt) in the
   shard format (user content may be a list of `{"type": "image"}` /
   `{"type": "text", "text": ...}` parts; `images` are encoded image bytes in
   the order of the image parts). Images are squashed to 384x384 crops like in
@@ -55,22 +56,23 @@ def load_vlm(ckpt: str, device: str = "cuda", root: str = "."):
     return vlm, tok
 
 
-def encode_prompt(tok, messages: list[dict], n_images: int) -> tuple[list[int], int]:
+def encode_prompt(tok, messages: list[dict], n_images: int,
+                  tools: list | None = None) -> tuple[list[int], int]:
     n_tok = 64 if n_images > 2 else 144
-    text, _ = render_text(to_chat(messages, n_tok), add_generation_prompt=True)
+    text, _ = render_text(to_chat(messages, n_tok), tools, add_generation_prompt=True)
     return tok(text, add_special_tokens=False)["input_ids"], n_tok
 
 
 @torch.no_grad()
-def generate(vlm: VLM, tok, items: list[tuple[list[dict], list[bytes]]],
+def generate(vlm: VLM, tok, items: list[tuple],
              max_new_tokens: int = 32) -> list[str]:
     dev = vlm.marker_emb_delta.device
     stop = {tok.convert_tokens_to_ids("<|im_end|>"),
             tok.convert_tokens_to_ids("<|endoftext|>")}
     pad = tok.convert_tokens_to_ids("<|endoftext|>")
     seqs, crops, counts = [], [], []
-    for messages, images in items:
-        ids, n_tok = encode_prompt(tok, messages, len(images))
+    for messages, images, *rest in items:
+        ids, n_tok = encode_prompt(tok, messages, len(images), rest[0] if rest else None)
         if ids.count(vlm.image_pad_id) != n_tok * len(images):
             raise ValueError("image parts and images don't match")
         seqs.append(ids)
