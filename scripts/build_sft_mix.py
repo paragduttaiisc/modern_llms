@@ -399,7 +399,13 @@ def _openai_tools(tools) -> list[dict] | None:
 def conv_toucan(row, src):
     """Toucan (MCP tool use): roles user / assistant / tool_call (a Python
     dict literal whose `arguments` is a JSON string) / tool_response. A call
-    joins the assistant turn just before it when that turn has no call."""
+    joins the assistant turn just before it when that turn has no call.
+
+    The text of an assistant turn that makes calls is dropped: Toucan writes
+    a plan before 98% of its first calls ("I'll help you... Let me start
+    by..."), and stage 3 v2 learned to narrate before 84% of its BFCL calls
+    and then make only the first of several independent ones (BFCL
+    parallel_multiple 47.5% -> 27%)."""
     tools = _openai_tools(row["tools"])
     msgs = _json_or_none(row["messages"])
     if not tools or not isinstance(msgs, list):
@@ -426,6 +432,9 @@ def conv_toucan(row, src):
             out.append({"role": role, "content": _text(c)})
         else:
             return None
+    for m in out:
+        if m.get("tool_calls"):
+            m["content"] = ""
     return {"messages": out, "tools": tools}
 
 
@@ -621,7 +630,7 @@ STAGE3_SOURCES = [
      "files": [f"data/train-{i:05d}-of-00050.parquet" for i in range(8)],
      "conv": conv_instruction_output, "min_test_score": 0.9, "quota": 70 * M},
     _re("tulu_tir", 40 * M),
-    # Agentic: multi-turn tool use, when not to call, SWE and ReAct agents
+    # Agentic: multi-turn tool use, when not to call, SWE agents
     # (~330M available; the replayed tool sets are small)
     # Toucan: every subset but `irrelevant` (all of it, ~175M; first replies
     # call a tool); `irrelevant` (40k conversations, no calls) capped at ~8k.
@@ -639,11 +648,8 @@ STAGE3_SOURCES = [
     {"name": "swe_agent", "group": "agent",
      "repo": "nebius/SWE-agent-trajectories", "files": ["data/*.parquet"],
      "conv": conv_swe_agent, "quota": 40 * M},
-    {"name": "flan_toolbench", "group": "agent", "repo": FLAN,
-     "files": ["data/toolbench_tflan_60p_r10r5u7.jsonl",
-               "data/toolbench_react_10p.jsonl",
-               "data/toolbench_negative.jsonl"], "fmt": "jsonl",
-     "conv": conv_agent_flan, "quota": 30 * M},
+    # Agent-FLAN's ToolBench split is left out: ReAct prose/JSON calls in
+    # the assistant text (no structured tools), results as user turns.
     _re("toolace", 40 * M, "agent"),
     _re("apigen_mt", 15 * M, "agent"),
     _re("agentinstruct", 20 * M),
