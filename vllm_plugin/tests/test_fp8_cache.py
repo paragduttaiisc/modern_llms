@@ -8,7 +8,13 @@ with vLLM installed:
 2. the FP8 decode kernel on packed rows matches the bf16 key-scale kernel
    (mla_kernel.mla_decode_kscale) run on the same rows unpacked to a bf16
    cache, and an fp32 torch reference.
+
+On sm_89+ it also checks that the sm_80 write path (no Triton FP8 type)
+writes the same bytes; MODERN_VLLM_NO_NATIVE_FP8=1 runs everything on that
+path.
 """
+import os
+
 import torch
 from modern_vllm import fp8_cache
 from modern_vllm.mla_kernel import (
@@ -57,6 +63,15 @@ k_pe_pad = torch.cat([k_pe, torch.randn(5, R, device=dev).bfloat16()])
 
 cache = torch.zeros(PAGES, PS, layout.row_elems, dtype=torch.bfloat16, device=dev)
 fp8_cache.pack_fp8_rows(kv_c_pad, k_pe_pad, cache, slots_pad, layout)
+native = fp8_cache.native_fp8()
+print(f"native Triton FP8: {native} (sm_{''.join(map(str, torch.cuda.get_device_capability()))})")
+if native:  # the sm < 89 write path (rounding in torch) must give the same bytes
+    os.environ["MODERN_VLLM_NO_NATIVE_FP8"] = "1"
+    cache_e = torch.zeros_like(cache)
+    fp8_cache.pack_fp8_rows(kv_c_pad, k_pe_pad, cache_e, slots_pad, layout)
+    del os.environ["MODERN_VLLM_NO_NATIVE_FP8"]
+    assert torch.equal(cache.view(torch.uint8), cache_e.view(torch.uint8)), "emulated pack"
+    print("sm_80 write path: identical bytes")
 
 # --- 1. unpack through the patched context gather
 fp8_cache.FP8_LAYOUT = layout

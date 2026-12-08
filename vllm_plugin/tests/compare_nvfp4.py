@@ -92,7 +92,7 @@ def run_ref(args) -> None:
         out = {}
         for m, kv in (("off", False), ("sim", fp8_kv)):
             hooks.mode = mode if m == "sim" else "off"
-            kw = {"past_key_values": FakeQuantCache("tile"), "use_cache": True} if kv else {}
+            kw = {"past_key_values": FakeQuantCache(args.kv_kind), "use_cache": True} if kv else {}
             logits = model(ids, **kw).logits[0, :-1]
             lps, tops = [], []
             for i in range(0, logits.shape[0], 1024):  # fp32 in pieces (8 GB GPUs)
@@ -134,6 +134,8 @@ def main() -> None:
     p.add_argument("--max-batched-tokens", type=int, default=None,
                    help="vLLM max_num_batched_tokens (small = chunked prefill)")
     p.add_argument("--max-num-seqs", type=int, default=None)
+    p.add_argument("--kv-kind", default="tile", choices=["tile", "mxfp8"],
+                   help="ref: FP8 cache format to simulate (mxfp8 = the MLX port's)")
     args = p.parse_args()
     run_vllm(args) if args.phase == "vllm" else run_ref(args)
 

@@ -50,7 +50,7 @@ Multi-head Latent Attention, Mixture of Experts, the Muon optimizer, multi-token
 | 🪆 | **Matryoshka nesting** | Train one model that contains smaller models (prefix slices of every weight), and extract them as standalone checkpoints |
 | 🌀 | **RoPE + SwiGLU + RMSNorm** | Rotary embeddings on a dedicated slice of each head, gated SwiGLU (or GELU / squared ReLU) feed-forward, pre-norm blocks |
 | 🧩 | **Scales to billions** | DDP, or ZeRO-2 via FSDP2 with pure-bf16 weights and fp32 optimizer state, plus optional activation checkpointing |
-| 📦 | **vLLM, MLX + NVFP4** | A vLLM plugin with the compressed MLA cache, 4-bit NVFP4 checkpoints and an optional FP8 KV cache: the 2.7B MoE runs on an 8 GB laptop GPU with a 280k-token KV cache; an MLX port runs the same NVFP4 weights on Apple GPUs |
+| 📦 | **vLLM, MLX + NVFP4** | A vLLM plugin with the compressed MLA cache, 4-bit NVFP4 checkpoints and an optional FP8 KV cache: the 2.7B MoE runs on an 8 GB laptop GPU with a 280k-token KV cache; an MLX port runs it on Apple GPUs (6-bit: near lossless at 1.65× bf16 speed) |
 | 📈 | **Built-in evaluation** | Validation perplexity and HellaSwag accuracy during training; logs to WandB or TensorBoard |
 
 ## 🧱 Architecture
@@ -231,8 +231,10 @@ vllm_plugin/
 ├── norm_tweak.py           Optional: tune norm gains to recover quantization loss
 └── tests/                  vLLM vs. training code, accuracy simulation, benchmarks
 mlx_port/
-├── modern_mlx.py           MLX model for mlx-lm (MLA latent cache, bf16 / NVFP4 / MXFP4)
+├── modern_mlx.py           MLX model for mlx-lm (MLA latent cache, per-component INT / FP8 / FP4, FP8 cache)
 ├── convert_mlx.py          Training checkpoint or FP4 export → MLX model folder
+├── eval_mlx.py             Quality (ΔNLL / KL / top-1) of quantized folders vs. bf16
+├── sweep_mlx.sh            Convert, evaluate and benchmark a list of formats
 ├── bench_mlx.py            Speed and memory on Apple GPUs
 └── tests/                  MLX vs. training code
 tokenizer/                  StarCoderBase tokenizer + 64 special tokens (vocab 49,216)
@@ -534,7 +536,7 @@ The bf16 cache is 6.9× smaller than standard attention's, and 1.7× smaller tha
 
 NVFP4 stores each weight in 4 bits (FP4 E2M1) with an FP8 scale per 16 weights and one fp32 scale per matrix. It quantizes the attention projections and every expert, which is about 96% of the parameters. The embedding, routers, norms and MLA up-projections stay bf16. The weights shrink from 5.07 GiB to 1.6 GiB (3.2× smaller), and the freed memory goes to the KV cache.
 
-**FP8 KV cache** (`--fp8-kv` on `convert.py` / `quantize_nvfp4.py`): the 384-dim latent is stored in FP8 E4M3 with one fp32 scale per 128 values; the RoPE key and the key scales stay bf16. That is 524 bytes per token and layer instead of 896. In simulation it is essentially lossless (ΔNLL < .001, top-1 agreement with the bf16 cache 99.1%), and with NVFP4 W4A16 weights it moves ΔNLL from .0104 to .0105. A Triton decode kernel reads the FP8 tiles directly, at the speed of the bf16 kernel.
+**FP8 KV cache** (`--fp8-kv` on `convert.py` / `quantize_nvfp4.py`): the 384-dim latent is stored in FP8 E4M3 with one fp32 scale per 128 values; the RoPE key and the key scales stay bf16. That is 524 bytes per token and layer instead of 896. In simulation it is essentially lossless (ΔNLL < .001, top-1 agreement with the bf16 cache 99.1%), and with NVFP4 W4A16 weights it moves ΔNLL from .0104 to .0105. A Triton decode kernel reads the FP8 tiles directly, at the speed of the bf16 kernel. GPUs without FP8 conversion in Triton (Ampere, e.g. A100) quantize the rows in PyTorch and decode FP8 bytes with an exact bit trick, so the same checkpoint works there with the same results.
 
 Measured with vLLM 0.34 on an RTX 5060 Laptop GPU (8 GB, Blackwell sm_120) at 97% memory utilization:
 
@@ -590,34 +592,48 @@ On GPUs without FP4 support (Ampere, e.g. A100), vLLM runs the same NVFP4 W4A16 
 
 ### Apple Silicon (MLX)
 
-`mlx_port/` runs the same model on Apple GPUs with [MLX](https://github.com/ml-explore/mlx) through `mlx-lm`, keeping the MLA latent cache (21 KiB per token). Weights can be bf16, NVFP4 or MXFP4. The NVFP4 folder reuses the vLLM export's codes and scales unchanged; MLX dequantizes them to exactly the same weights.
+`mlx_port/` runs the same model on Apple GPUs with [MLX](https://github.com/ml-explore/mlx) through `mlx-lm`, keeping the MLA latent cache (21 KiB per token). Attention, experts and the embedding can each get their own format: bf16, MLX's affine integer formats (2–8 bits, scale and bias per group), MXFP8, MXFP4 or NVFP4. NVFP4 and NVFP4 W4A4 folders reuse the vLLM export's codes and scales unchanged, and `--fp8-kv` stores the latent cache in FP8 (MXFP8: E4M3 with a power-of-two scale per 32 values; as lossless as the vLLM tile format in simulation).
 
 ```bash
 pip install mlx mlx-lm
 
-# bf16, or NVFP4 from quantize_nvfp4.py --a16, or MXFP4 from quantize_nvfp4.py --mxfp4
-python mlx_port/convert_mlx.py models/<Run>/checkpoint-xxx models/my_llm_mlx
-python mlx_port/convert_mlx.py models/my_llm_nvfp4a16 models/my_llm_mlx_nvfp4
+# recommended: 6-bit everywhere (near lossless), or 8-bit attention + 4-bit experts (smallest, fastest)
+python mlx_port/convert_mlx.py models/<Run>/checkpoint-xxx models/my_llm_mlx_int6 \
+    --attn affine:6:64 --experts affine:6:64 --embed affine:6:64
+python mlx_port/convert_mlx.py models/<Run>/checkpoint-xxx models/my_llm_mlx_a8i4 \
+    --attn affine:8:64 --experts affine:4:32 --embed affine:8:64
 
-mlx_lm.generate --model models/my_llm_mlx_nvfp4 --trust-remote-code --prompt "Hello"
+mlx_lm.generate --model models/my_llm_mlx_int6 --trust-remote-code --prompt "Hello"
 ```
 
 Against the training model, MLX's log-probs differ by 0.02–0.06 on average (top-1 agreement 97–100%), the same bf16-level noise as vLLM (`mlx_port/tests/compare_mlx.py`).
 
-Measured on a MacBook with an Apple M2 (8-core GPU, 16 GB), MLX 0.32:
+**Which format on a Mac?** `mlx_port/sweep_mlx.sh` converts a list of recipes and measures each one in MLX: quality with `eval_mlx.py` (ΔNLL, KL and top-1 vs. bf16 on 32 held-out SFT conversations per group, the same draw as the GPU simulation), speed with `bench_mlx.py`. Apple M2 (8-core GPU, 16 GB), MLX 0.32; decode speeds are medians of three interleaved runs:
 
-| | bf16 | **NVFP4** | MXFP4 |
-|---|---|---|---|
-| Weights | 5.07 GiB | **1.56 GiB** | 1.48 GiB |
-| Peak memory, 8k-token prompt | 5.9 GiB | **2.5 GiB** | 2.5 GiB |
-| Decode, 1 sequence | 37 tok/s | **69 tok/s** | 70 tok/s |
-| Decode, 4 / 16 / 64 sequences | 64 / 125 / **373** tok/s | **100 / 129** / 331 tok/s | 89 / 105 / 281 tok/s |
-| Prefill 1k / 4k / 8k tokens | **1.0 / 4.6 / 11.4 s** | 1.5 / 6.5 / 14.8 s | 1.5 / 6.9 / 16.3 s |
-| ΔNLL vs. bf16 (above) | | **.011** | .027 |
+| Weights (attention / experts) | Size | Decode, 1 / 4 seq. | Prefill 1k | ΔNLL | KL | Top-1 |
+|---|---|---|---|---|---|---|
+| bf16 | 5.07 GiB | 39 / 59 tok/s | **1.3 s** | | | |
+| INT8 | 2.71 GiB | 58 / 78 | 1.8 s | **.0001** | .001 | 99.1% |
+| **INT6** (6-bit embedding) | **2.09 GiB** | **65 / 78** | 2.0 s | **.0010** | .003 | 98.1% |
+| INT5 ¹ | 1.80 GiB | 62 / 75 | 2.2 s | .0034 | .007 | 97.4% |
+| **INT8 / INT4 g32** | **1.70 GiB** | **69 / 91** | 2.0 s | **.0085** | .011 | 96.8% |
+| INT8 / NVFP4 ¹ | 1.55 GiB | 68 / 84 | 1.9 s | .0078 | .010 | 96.9% |
+| INT4 g32 | 1.65 GiB | 72 / 91 | 2.0 s | .0145 | .018 | 95.9% |
+| NVFP4 W4A16 | 1.49 GiB | 63 / 80 | 2.0 s | .0147 | .018 | 95.9% |
+| INT4 g128 | 1.42 GiB | 66 / 87 | 2.4 s | .0303 | .035 | 94.3% |
+| MXFP4 ¹ | 1.42 GiB | 70 / 86 | 2.0 s | .0272 | .034 | 94.4% |
+| MXFP8 ¹ | 2.63 GiB | 54 / 61 | 2.4 s | .0030 | .005 | 97.6% |
+| INT3 ¹ | 1.19 GiB | 73 / 91 | 1.8 s | .1378 | .141 | 88.5% |
 
-- **NVFP4 is the format to use on Macs too.** It decodes 1.9× faster than bf16 at one sequence, because single-stream decoding is limited by reading the weights, and it is 2.5× more accurate than MXFP4 at almost the same size.
-- **Prefill is 30–45% slower with FP4 on the M2.** Apple GPUs before the M5 have no low-precision matrix units, so 4-bit weights are unpacked to 16 bits inside every matrix multiply. The same holds at large decode batches.
+INT here is round-to-nearest affine quantization (`mx.quantize`, group 64 unless noted); the embedding is 8-bit in every quantized row except INT6. ¹ Single run (sweep), so its speed is less certain.
+
+- **INT6 keeps almost everything** (ΔNLL .001, 15× less loss than NVFP4) at 1.65× bf16's decode speed, in 2.1 GiB. It is the default to use on a Mac with room for it.
+- **8-bit attention with INT4 g32 experts** is the fastest format that stays accurate: 1.75× bf16, 1.7 GiB, and 40% less loss than NVFP4. Attention is about 6% of the weights but almost half of INT4's error. NVFP4 experts with 8-bit attention do about as well (smaller, slightly more accurate, a little slower).
+- **NVFP4 is not the best 4-bit format in MLX.** On NVIDIA GPUs it has hardware support and beats INT4 g128 (above); on the M2 every 4-bit format is dequantized in software, so INT4 with group 32 matches its accuracy and decodes faster. INT4 g32 spends 5 bits per weight on codes plus scale and bias, NVFP4 4.5.
+- **Decode isn't bandwidth-bound yet:** going from 8 to 4 bits gains only ~20%, because at one sequence the 2.7B MoE spends much of each step on per-layer overhead, not on reading weights.
+- **Prefill is about 1.6× slower quantized than in bf16.** Apple GPUs before the M5 have no low-precision matrix units, so quantized weights are unpacked to 16 bits inside every matrix multiply. For long prompts on a Mac with enough memory, bf16 prefills fastest.
 - The M5's Neural Accelerators speed up 16-bit and INT8 matrix multiplies; macOS 27 adds FP4 types (including MXFP4) to Metal, but whether any shipping chip runs them in hardware hasn't been shown.
+- MLX also runs NVFP4 W4A4 exports (activations quantized with `mx.qqmm`), with the same accuracy as on the GPU.
 
 ## 📊 Evaluation and logging
 
@@ -675,7 +691,7 @@ Training logs the total loss and its parts (`lm_loss`, `mtp_loss`, `router_loss`
 - [x] **vLLM serving**: a vLLM plugin with PagedAttention, continuous batching and the MLA latent KV cache (QK-norm folded into the absorbed attention)
 - [x] **NVFP4 quantization**: weight-only (W4A16) and weights + activations (W4A4) checkpoints for vLLM on Blackwell GPUs (W4A16 also on Ampere via Marlin), with an accuracy simulation and an INT4 comparison
 - [x] **FP8 KV cache** for vLLM: 1.7× more context in the same memory at the same speed
-- [x] **MLX port** for Apple GPUs: bf16, NVFP4 and MXFP4 weights through mlx-lm
+- [x] **MLX port** for Apple GPUs through mlx-lm: per-component INT/FP8/FP4 weights, FP8 cache, measured format sweep
 
 </details>
 

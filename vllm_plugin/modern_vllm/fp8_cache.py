@@ -23,7 +23,15 @@ this file:
     chunked-prefill context.
 Scale per tile = max|x| / 448, values rounded to nearest even, as in the
 simulation; re-quantizing an already rounded latent reproduces its codes.
+
+GPUs before sm_89 (A100) have no FP8 type in Triton. There the write
+rounds in torch (whose FP8 conversion works everywhere) and the kernel only
+stores the bytes, and decode turns each E4M3 byte into fp16 with integer
+ops: moving the sign, exponent and mantissa bits into fp16's positions
+gives exactly value / 256 (the exponent biases differ by 8; E4M3
+subnormals land on fp16 subnormals), and the 256 goes into the tile scale.
 """
+import os
 from dataclasses import dataclass
 
 import torch
@@ -43,6 +51,14 @@ def _strides_bytes(kv_cache: torch.Tensor) -> tuple[int, int]:
 
 FP8_MAX = 448.0
 TILE = 128
+
+
+def native_fp8(device: torch.device | None = None) -> bool:
+    """Triton has the E4M3 type (float8e4nv) from sm_89 (Ada, Hopper, Blackwell).
+    MODERN_VLLM_NO_NATIVE_FP8=1 forces the sm_80 path (for testing it on newer GPUs)."""
+    if os.environ.get("MODERN_VLLM_NO_NATIVE_FP8") == "1":
+        return False
+    return torch.cuda.get_device_capability(device) >= (8, 9)
 
 
 @dataclass(frozen=True)
@@ -97,6 +113,8 @@ def fp8_tile_qdq(c: torch.Tensor) -> torch.Tensor:
 def _pack_kernel(
     C,  # [T, >= L + 2H] bf16: [c | inv_s pairs]
     stride_c,
+    Q8,  # [T, L] uint8 FP8 codes and
+    S8,  # [T, NT] fp32 tile scales, computed in torch (PRE; else unused)
     KPE,  # [T, R] bf16
     stride_kpe,
     SLOT,  # [T] int64, < 0 = padding
@@ -112,6 +130,7 @@ def _pack_kernel(
     R: tl.constexpr,
     INV_OFF: tl.constexpr,
     ROPE_OFF: tl.constexpr,
+    PRE: tl.constexpr,  # no Triton FP8 type (sm < 89): codes come from torch
 ):
     t = tl.program_id(0)
     slot = tl.load(SLOT + t).to(tl.int64)
@@ -122,10 +141,14 @@ def _pack_kernel(
     tiles = tl.arange(0, NT_P2)
     offs = tiles[:, None] * TILE_ + tl.arange(0, TILE_)[None, :]
     mask = (tiles < NT)[:, None]
-    x = tl.load(C + t * stride_c + offs, mask=mask, other=0.0).to(tl.float32)
-    scale = tl.maximum(tl.max(tl.abs(x), 1) / 448.0, 1e-12)
-    y = tl.minimum(tl.maximum(x / scale[:, None], -448.0), 448.0)
-    q = y.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+    if PRE:
+        q = tl.load(Q8 + t * L + offs, mask=mask, other=0)
+        scale = tl.load(S8 + t * NT + tiles, mask=tiles < NT, other=0.0)
+    else:
+        x = tl.load(C + t * stride_c + offs, mask=mask, other=0.0).to(tl.float32)
+        scale = tl.maximum(tl.max(tl.abs(x), 1) / 448.0, 1e-12)
+        y = tl.minimum(tl.maximum(x / scale[:, None], -448.0), 448.0)
+        q = y.to(tl.float8e4nv).to(tl.uint8, bitcast=True)
     tl.store(base + offs, q, mask=mask)
     tl.store((base + L).to(tl.pointer_type(tl.float32)) + tiles, scale, mask=tiles < NT)
 
@@ -148,13 +171,21 @@ def pack_fp8_rows(kv_c: torch.Tensor, k_pe: torch.Tensor, kv_cache: torch.Tensor
     assert kv_c.stride(-1) == 1 and k_pe.stride(-1) == 1
     page_size = kv_cache.shape[1]
     page_stride, tok_stride = _strides_bytes(kv_cache)
+    pre = not native_fp8(kv_cache.device)
+    q8 = s8 = kv_c  # placeholders, unused by the native path
+    if pre:  # same rounding as the kernel's (and fp8_tile_qdq's), in torch
+        L = layout.latent
+        x = kv_c[:T, :L].float().view(T, layout.tiles, TILE)
+        s8 = (x.abs().amax(-1, keepdim=True) / FP8_MAX).clamp_min(1e-12)
+        q8 = (x / s8).clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn).view(torch.uint8)
+        q8, s8 = q8.reshape(T, L).contiguous(), s8.reshape(T, layout.tiles).contiguous()
     _pack_kernel[(T,)](
-        kv_c, kv_c.stride(0), k_pe, k_pe.stride(0), slot_mapping.flatten(),
+        kv_c, kv_c.stride(0), q8, s8, k_pe, k_pe.stride(0), slot_mapping.flatten(),
         kv_cache.view(torch.uint8), page_stride, tok_stride,
         PAGE_SIZE=page_size, L=layout.latent, NT=layout.tiles,
         NT_P2=triton.next_power_of_2(layout.tiles), TILE_=TILE,
         NS=2 * layout.heads, R=layout.rope,
-        INV_OFF=layout.inv_off, ROPE_OFF=layout.rope_off,
+        INV_OFF=layout.inv_off, ROPE_OFF=layout.rope_off, PRE=pre,
     )
 
 
@@ -175,14 +206,19 @@ def unpack_rows(rows: torch.Tensor, layout: Fp8RowLayout,
 
 @triton.jit
 def _tile_scores(q_ptr, row, t: tl.constexpr, offs_c, mask_hq, mask_n, TILE_: tl.constexpr,
-                 L: tl.constexpr, BLOCK_N: tl.constexpr):
+                 L: tl.constexpr, BLOCK_N: tl.constexpr, NATIVE: tl.constexpr):
     """Tile t of the latent: fp16 query tile, FP8 keys as fp16 (exact), the
     tile's scale applied to the [H, N] product instead of to every key."""
     qt = tl.load(q_ptr + t * TILE_ + offs_c[None, :], mask=mask_hq, other=0.0).to(tl.float16)
     k8 = tl.load(row[None, :] + t * TILE_ + offs_c[:, None], mask=mask_n[None, :], other=0,
                  cache_modifier=".cg")
-    kt = k8.to(tl.float8e4nv, bitcast=True).to(tl.float16)  # [TILE, N]
     st = tl.load((row + L).to(tl.pointer_type(tl.float32)) + t, mask=mask_n, other=0.0)
+    if NATIVE:
+        kt = k8.to(tl.float8e4nv, bitcast=True).to(tl.float16)  # [TILE, N]
+    else:  # E4M3 bits moved into fp16's places = value / 256, exactly
+        b = k8.to(tl.uint16)
+        kt = (((b & 0x7F) << 7) | ((b & 0x80) << 8)).to(tl.float16, bitcast=True)
+        st = st * 256.0
     return tl.dot(qt, kt) * st[None, :], kt, st
 
 
@@ -214,6 +250,7 @@ def _fwd_kernel_stage1_fp8(
     BLOCK_H: tl.constexpr,
     NUM_KV_SPLITS: tl.constexpr,
     PAGE_SIZE: tl.constexpr,
+    NATIVE: tl.constexpr,  # Triton FP8 type available (sm >= 89)
 ):
     """vLLM's grouped MLA decode (as mla_kernel.py) over packed FP8 rows.
     The latent is handled per 128-value tile, each with its own [H, TILE]
@@ -257,19 +294,20 @@ def _fwd_kernel_stage1_fp8(
             kr = tl.load((row + ROPE_OFF).to(tl.pointer_type(tl.bfloat16))[None, :]
                          + offs_r[:, None], mask=mask_n[None, :], other=0.0)
             qk = tl.dot(q_pe, kr.to(q_pe.dtype))  # [BLOCK_H, BLOCK_N], fp32
-            s0, k0, sc0 = _tile_scores(q_ptr, row, 0, offs_c, mask_hq, mask_n, TILE_, L, BLOCK_N)
+            s0, k0, sc0 = _tile_scores(q_ptr, row, 0, offs_c, mask_hq, mask_n, TILE_, L, BLOCK_N,
+                                       NATIVE)
             qk += s0
             if NT > 1:
                 s1, k1, sc1 = _tile_scores(q_ptr, row, 1, offs_c, mask_hq, mask_n, TILE_, L,
-                                           BLOCK_N)
+                                           BLOCK_N, NATIVE)
                 qk += s1
             if NT > 2:
                 s2, k2, sc2 = _tile_scores(q_ptr, row, 2, offs_c, mask_hq, mask_n, TILE_, L,
-                                           BLOCK_N)
+                                           BLOCK_N, NATIVE)
                 qk += s2
             if NT > 3:
                 s3, k3, sc3 = _tile_scores(q_ptr, row, 3, offs_c, mask_hq, mask_n, TILE_, L,
-                                           BLOCK_N)
+                                           BLOCK_N, NATIVE)
                 qk += s3
 
             inv_row = (row + INV_OFF).to(tl.pointer_type(tl.bfloat16))
@@ -357,7 +395,7 @@ def mla_decode_fp8(
         R=layout.rope, INV_OFF=layout.inv_off, ROPE_OFF=layout.rope_off,
         BLOCK_N=32, BLOCK_H=BLOCK_H,
         NUM_KV_SPLITS=num_kv_splits, PAGE_SIZE=page_size,
-        num_warps=4, num_stages=2,
+        NATIVE=native_fp8(kv_cache.device), num_warps=4, num_stages=2,
     )
     # Stage 2 (merge the KV splits) only reads the width of its v_buffer
     _decode_softmax_reducev_fwd(

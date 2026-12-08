@@ -9,7 +9,9 @@ cached MLA latent and rotated RoPE key are rounded to FP8 when written
 (FakeQuantCache), as vLLM would store them. "fp8kv_tensor" rounds the whole
 row with one scale of 1.0, like vLLM's default `kv_cache_dtype=fp8`;
 "fp8kv_tile" scales each 128-value tile of the latent by its own max and
-keeps the RoPE key in bf16 (DeepSeek's FP8 MLA cache layout). The model's
+keeps the RoPE key in bf16 (DeepSeek's FP8 MLA cache layout; the vLLM
+plugin's). "fp8kv_mxfp8" uses a power-of-two scale per 32 values, MLX's
+mxfp8 (the MLX port's FP8 cache). The model's
 key RMS (QK-norm) is then computed from the rounded latent.
 
 --int4 adds weight-only INT4 with groups of 128 (what GPTQ / AWQ checkpoints
@@ -66,6 +68,12 @@ class FakeQuantCache:
     def update(self, c: torch.Tensor, k_rope: torch.Tensor, layer_idx: int):
         if self.kind == "tensor":
             return fp8_round(c, 1.0), fp8_round(k_rope, 1.0)
+        if self.kind == "mxfp8":  # MLX's mxfp8 (mlx_port LatentFP8Cache)
+            ct = c.float().reshape(*c.shape[:-1], -1, 32)
+            amax = ct.abs().amax(-1, keepdim=True)
+            e = torch.ceil(torch.log2(amax / FP8_MAX)).clamp(-127, 127)
+            scale = torch.exp2(torch.where(amax > 0, e, torch.full_like(e, -127)))
+            return fp8_round(ct, scale).reshape(c.shape).to(c.dtype), k_rope
         L = c.shape[-1]
         assert L % self.tile == 0, c.shape
         ct = c.float().reshape(*c.shape[:-1], L // self.tile, self.tile)
@@ -110,7 +118,9 @@ def main() -> None:
     if args.fp8_kv:
         for kind in ("tensor", "tile"):
             variants[f"fp8kv_{kind}"] = ("off", None, kind)
+        variants["fp8kv_mxfp8"] = ("off", None, "mxfp8")
         variants["w4a16_fp8kv_tile"] = ("w4a16", None, "tile")
+        variants["w4a16_fp8kv_mxfp8"] = ("w4a16", None, "mxfp8")
 
     from model import Model
     model = Model.from_pretrained(args.ckpt, dtype=torch.bfloat16).cuda().eval()  # pyright: ignore[reportCallIssue]
