@@ -431,9 +431,17 @@ def conv_toucan(row, src):
 
 def conv_when2call(row, src):
     """When2Call SFT: tools offered, the right answer is to ask for missing
-    details or say no tool fits (no calls in this split)."""
+    details or say no tool fits (no calls in this split). Only the refusals
+    are kept: the split has no matching samples where the call is made, and
+    its "could you please specify X?" replies taught the stage 3 model to
+    ask for parameters BFCL questions already give (or that are optional)
+    instead of calling (61% of BFCL simple/multiple, 2026-12-08)."""
+    msgs = _msgs(row["messages"])
+    first = next((m for m in msgs if m["role"] == "assistant"), None)
+    if first is None or (first.get("content") or "").rstrip().endswith("?"):
+        return None
     tools = _openai_tools(row["tools"])
-    return {"messages": _msgs(row["messages"]), "tools": tools or None}
+    return {"messages": msgs, "tools": tools or None}
 
 
 def conv_swe_agent(row, src):
@@ -615,8 +623,16 @@ STAGE3_SOURCES = [
     _re("tulu_tir", 40 * M),
     # Agentic: multi-turn tool use, when not to call, SWE and ReAct agents
     # (~330M available; the replayed tool sets are small)
+    # Toucan: every subset but `irrelevant` (all of it, ~175M; first replies
+    # call a tool); `irrelevant` (40k conversations, no calls) capped at ~8k.
+    # Taking all of it made a third of stage 3's tool conversations no-call
+    # ones and BFCL calls collapsed (non-live AST 67% -> 37%).
     {"name": "toucan", "group": "agent", "repo": "Agent-Ark/Toucan-1.5M",
-     "files": ["SFT/*.parquet"], "conv": conv_toucan, "quota": 225 * M},  # all of it
+     "files": ["SFT/*.parquet"], "conv": conv_toucan, "quota": 225 * M,
+     "subsets": ["single-turn-original", "single-turn-diversify", "multi-turn"]},
+    {"name": "toucan_irrelevant", "group": "agent",
+     "repo": "Agent-Ark/Toucan-1.5M", "files": ["SFT/*.parquet"],
+     "conv": conv_toucan, "quota": 10 * M, "subsets": ["irrelevant"]},
     {"name": "when2call", "group": "agent", "repo": "nvidia/When2Call",
      "files": ["train/when2call_train_sft.jsonl"], "fmt": "jsonl",
      "conv": conv_when2call, "quota": 10 * M},
@@ -639,7 +655,7 @@ STAGE3_SOURCES = [
     _re("smol_smol-constraints", 10 * M),
     _re("tulu_persona_if", 10 * M),
     _re("tulu_wildchat", 10 * M),
-    _re("smol_apigen-80k", 10 * M),
+    _re("smol_apigen-80k", 40 * M),  # all ~82k: direct single-turn calls
     _re("openmath2", 60 * M),
     _re("smol_numina-cot-100k", 20 * M),
     _re("tulu_persona_math", 10 * M),
@@ -834,6 +850,8 @@ def _convert_one(job):
     with gzip.open(tmp, "wt", encoding="utf-8") as f:
         for row in _rows(Path(out), src):
             if "tulu_source" in src and row.get("source") != src["tulu_source"]:
+                continue
+            if "subsets" in src and row.get("subset_name") not in src["subsets"]:
                 continue
             stats["rows"] += 1
             try:

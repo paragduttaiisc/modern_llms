@@ -15,6 +15,8 @@
 # sets the smoke log's suffix, to compare several settings; SMOKE_EVAL=1
 # evaluates at the start and at step 15 (32 windows per text val group).
 #
+# NAME and SFT3 override the run name and the text windows' directory.
+#
 # Runs from a separate copy of the vlm branch (not the main checkout), with
 # data -> the shared data directory. Sources missing from data/VLM are left
 # out (listed at start), so check the printed mix before a full run.
@@ -24,7 +26,8 @@ export PYTORCH_ALLOC_CONF=expandable_segments:True
 MODE=${1:?usage: run_vlm_stage3.sh smoke | train N_ITERS}
 LLM=$HOME/Codes/modern_llms/models/MoE-8x2-100B-QKNorm-SFT/checkpoint-6371  # config only
 INIT=models/VLM-Stage2/checkpoint-10000  # all weights
-NAME=VLM-Stage3
+NAME=${NAME:-VLM-Stage3}
+SFT3=${SFT3:-data/SFT3}  # text windows (v2 = rebalanced tool data: data/SFT3_v2)
 mkdir -p logs models
 
 # source:weight. Weights are per sample (the loader picks a source, then a
@@ -58,7 +61,7 @@ done
 
 # --stage=2 = everything trains; --init-vlm loads all of stage 2's weights
 COMMON=(--stage=2 --llm=$LLM --init-vlm=$INIT --train-sources="$TRAIN"
-        --val-sources="$VAL" --text-manifest=data/SFT3/manifest.json --text-frac=0.72
+        --val-sources="$VAL" --text-manifest=$SFT3/manifest.json --text-frac=0.72
         --text-val-groups=code,agent,tools,chat --text-val-windows=64
         --exclude-samples=data/VLM/stage3_blocklist.json
         # LLM block checkpointing is needed (OOM at the logits in backward
