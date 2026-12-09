@@ -36,6 +36,18 @@ constant.
 Eval (greedy, no-think, by the rollout servers) on GSM8K test, MATH-500 and
 MBPP test at step 0 and every --eval-every steps. Checkpoints (config.json +
 bf16 model.safetensors, same keys as --init) every --save-every steps.
+
+VLM mode (--vlm-ckpt <VLM checkpoint>, --init = its llm/ folder): grounding
+and pointing tasks served by `vlm_rollout.py` (vLLM fed prompt embeddings
+with the image features scattered in). The trainer wraps the LLM in the VLM;
+vision encoders, projector and marker embeddings stay frozen in bf16 and
+outside FSDP (`ignored_params`), so only the LLM trains, and the vision side
+of the checkpoint stays valid:
+
+    CUDA_VISIBLE_DEVICES=0,1,2,3,4,5 torchrun --nproc_per_node=6 scripts/rl/grpo.py \\
+        --init $CK/llm --vllm-model models/s3v3_vllm --vlm-ckpt $CK \\
+        --mix refcoco=0.4,roborefit=0.3,robopoint=0.3 --max-tokens 256 \\
+        --eval-max-tokens 256 --rollout-gpus 6,7 --out models/GRPO-VLM-ground-f1
 """
 import argparse
 import json
@@ -58,7 +70,6 @@ from model import Model  # noqa: E402
 from utils.train_utils import build_muon_optimizer  # noqa: E402
 
 PRETRAIN_MUON_LR, PRETRAIN_ADAMW_LR = 2e-2, 1e-3
-TASKS = ("gsm8k", "math", "mbpp")
 
 
 # ---- rollout servers (rank 0) ---------------------------------------------
@@ -78,10 +89,14 @@ class Rollouts:
                 and not k.startswith("TORCHELASTIC")}
         self.procs, self.conns = [], []
         for i, g in enumerate(gpus):
-            cmd = [a.vllm_python, os.path.join(HERE, "rollout.py"), "--model", a.vllm_model,
+            script = "vlm_rollout.py" if a.vlm_ckpt else "rollout.py"
+            cmd = [a.vllm_python, os.path.join(HERE, script), "--model", a.vllm_model,
                    "--port", str(a.port + i), "--server", f"{i}/{len(gpus)}",
                    "--seed", str(a.seed), "--mix", a.mix, "--gpu-mem", str(a.gpu_mem),
                    "--max-model-len", str(a.max_model_len)]
+            if a.vlm_ckpt:
+                cmd += ["--vlm-ckpt", os.path.abspath(a.vlm_ckpt),
+                        "--eval-limit", str(a.eval_limit)]
             log = open(os.path.join(a.out, f"rollout_{i}.log"), "a")  # noqa: SIM115
             self.procs.append(subprocess.Popen(
                 cmd, env=dict(env0, CUDA_VISIBLE_DEVICES=g), stdout=log,
@@ -132,7 +147,7 @@ def build_batch(groups: list[dict], a, world: int) -> tuple[list[list], dict]:
     every rank runs the same number of forward/backward passes) and stats."""
     stats: dict = {}
     seqs = []
-    for t in TASKS:
+    for t in sorted({g["task"] for g in groups}):
         rs = [r["reward"] for g in groups if g["task"] == t for r in g["responses"]]
         if rs:
             stats[f"reward/{t}"] = sum(rs) / len(rs)
@@ -153,11 +168,15 @@ def build_batch(groups: list[dict], a, world: int) -> tuple[list[list], dict]:
             ids = g["prompt_ids"] + r["ids"]
             if len(ids) > a.pack_len:
                 raise ValueError(f"sequence of {len(ids)} tokens > --pack-len")
+            # VLM groups carry their images (encoded bytes, one object per
+            # group, which pickling shares between its sequences)
             seqs.append({"ids": ids, "n_prompt": len(g["prompt_ids"]),
-                         "lp": r["logprobs"], "adv": adv})
+                         "lp": r["logprobs"], "adv": adv,
+                         "images": g.get("images", []),
+                         "image_tokens": g.get("image_tokens", [])})
     stats["rollout/signal_groups"] = n_signal / len(groups)
     stats["rollout/all_right_groups"] = sum(
-        all(r["reward"] == 1 for r in g["responses"]) for g in groups) / len(groups)
+        all(r["reward"] >= 1 for r in g["responses"]) for g in groups) / len(groups)
     # First-fit decreasing into windows, then longest-first onto the rank
     # with the fewest tokens.
     windows: list[list] = []
@@ -214,6 +233,17 @@ def window_tensors(win: list[dict] | None, L: int, dev) -> dict:
 
 # ---- training --------------------------------------------------------------
 
+def image_inputs(win: list[dict] | None, dev) -> dict:
+    """VLM model inputs for a window: every sequence's images in order."""
+    imgs = [(b, n) for s in (win or []) for b, n in
+            zip(s.get("images", []), s.get("image_tokens", []), strict=True)]
+    if not imgs:
+        return {}
+    from vlm.data import load_crop
+    return {"pixel_values": torch.stack([load_crop(b) for b, _ in imgs]).to(dev),
+            "image_tokens": torch.tensor([n for _, n in imgs], device=dev)}
+
+
 def train_step(model, opt, sched, my_windows: list, n_tokens: int, a, dev) -> dict:
     world = dist.get_world_size()
     model.train()
@@ -221,7 +251,8 @@ def train_step(model, opt, sched, my_windows: list, n_tokens: int, a, dev) -> di
     for win in my_windows:
         t = window_tensors(win, a.pack_len, dev)
         out = model(input_ids=t["ids"][None], position_ids=t["pos"][None],
-                    segment_ids=t["seg"][None], use_cache=False)
+                    segment_ids=t["seg"][None], use_cache=False,
+                    **(image_inputs(win, dev) if a.vlm_ckpt else {}))
         logits = out.logits[0]
         idx = t["mask"].nonzero().squeeze(1)
         z = logits[idx].float() / a.temperature
@@ -254,9 +285,11 @@ def train_step(model, opt, sched, my_windows: list, n_tokens: int, a, dev) -> di
             "train/mean_w": float(acc[5] / n)}
 
 
-def save_weights(model, keys: dict[str, torch.dtype], path: str, rank: int) -> None:
+def save_weights(model, keys: dict[str, torch.dtype], path: str, rank: int,
+                 prefix: str = "") -> None:
     """safetensors with the --init checkpoint's keys and dtypes (bf16 weights,
-    fp32 RoPE frequencies), written by rank 0."""
+    fp32 RoPE frequencies), written by rank 0. `prefix`: the LLM's prefix in
+    the model's state dict ("llm." in the VLM)."""
     from safetensors.torch import save_file
     from torch.distributed.checkpoint.state_dict import (
         StateDictOptions,
@@ -266,7 +299,7 @@ def save_weights(model, keys: dict[str, torch.dtype], path: str, rank: int) -> N
         full_state_dict=True, cpu_offload=True))
     if rank == 0:
         os.makedirs(path, exist_ok=True)
-        out = {k: sd[k].to(dt).contiguous() for k, dt in keys.items()}
+        out = {k: sd[prefix + k].to(dt).contiguous() for k, dt in keys.items()}
         tmp = os.path.join(path, "model.safetensors.tmp")
         save_file(out, tmp, metadata={"format": "pt"})
         os.replace(tmp, os.path.join(path, "model.safetensors"))
@@ -274,13 +307,45 @@ def save_weights(model, keys: dict[str, torch.dtype], path: str, rank: int) -> N
 
 
 def eval_metrics(results: list[dict]) -> dict:
+    """Servers return per-task sums with a count "n"; logged as means
+    ("correct" as "acc")."""
     m = {}
     for task in results[0]:
         tot = {k: sum(r[task][k] for r in results) for k in results[0][task]}
-        m[f"eval/{task}_acc"] = tot["correct"] / tot["n"]
-        m[f"eval/{task}_format"] = tot["format"] / tot["n"]
-        m[f"eval/{task}_len"] = tot["len"] / tot["n"]
+        for k, v in tot.items():
+            if k != "n":
+                m[f"eval/{task}_{'acc' if k == 'correct' else k}"] = v / max(1, tot["n"])
     return m
+
+
+def build_vlm(llm, ckpt: str):
+    """The VLM around `llm` with the checkpoint's vision encoders, projector
+    and marker embeddings (bf16, frozen); its LLM weights are not used."""
+    from safetensors.torch import load_file
+
+    from utils import get_tokenizer
+    from vlm.model import VLM, VisionTower
+    with open(os.path.join(ckpt, "vlm_config.json")) as f:
+        cfg = json.load(f)
+
+    def path(p: str) -> str:
+        return p if os.path.isabs(p) else os.path.join(ROOT, p)
+
+    tok = get_tokenizer()
+    ids = [tok.convert_tokens_to_ids(t)
+           for t in ("<|image_pad|>", "<|vision_start|>", "<|vision_end|>")]
+    vlm = VLM(llm, VisionTower(path(cfg["siglip"]), path(cfg["dino"])), *ids)
+    sd = {k: v for k, v in load_file(os.path.join(ckpt, "vlm_trainable.safetensors")).items()
+          if not k.startswith("llm.")}
+    missing, unexpected = vlm.load_state_dict(sd, strict=False)
+    missing = [k for k in missing if not k.startswith("llm.")]
+    if missing or unexpected:
+        raise ValueError(f"VLM checkpoint: missing {missing[:5]}, unexpected {unexpected[:5]}")
+    for n, p in vlm.named_parameters():
+        if not n.startswith("llm."):
+            p.requires_grad_(False)
+            p.data = p.data.to(torch.bfloat16)
+    return vlm
 
 
 def main() -> None:
@@ -314,6 +379,10 @@ def main() -> None:
     p.add_argument("--eval-every", type=int, default=25)
     p.add_argument("--save-every", type=int, default=50)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--vlm-ckpt", default=None,
+                   help="VLM checkpoint (vlm_config.json + vlm_trainable.safetensors): train the "
+                        "LLM inside the VLM on image tasks (vlm_rollout.py); vision stays frozen")
+    p.add_argument("--eval-limit", type=int, default=1000, help="VLM eval: items per task")
     p.add_argument("--wandb-run-name", default=None)
     p.add_argument("--wandb-project", default="improved-transformer")
     p.add_argument("--wandb-entity", default="statsml-csa-iisc")
@@ -343,23 +412,29 @@ def main() -> None:
     with safe_open(os.path.join(a.init, "model.safetensors"), "pt") as f:
         st_dtypes = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32}
         keys = {k: st_dtypes[f.get_slice(k).get_dtype()] for k in f.keys()}  # noqa: SIM118 (safe_open, not a dict)
-    model = Model.from_pretrained(a.init, dtype=torch.float32)
-    model.config.block_checkpoint = a.ckpt
-    if model.config.dropout != 0:
+    llm = Model.from_pretrained(a.init, dtype=torch.float32)
+    llm.config.block_checkpoint = a.ckpt
+    if llm.config.dropout != 0:
         raise ValueError("packed windows need dropout 0 (FlexAttention)")
     # rotary_embedding_torch keeps its (frozen) frequencies as a Parameter,
     # which FSDP's mixed precision would cast to bf16; the checkpoints store
     # them in fp32 and vLLM uses them so. A buffer keeps its dtype.
-    freqs = model.rotary_emb.freqs.data
-    del model.rotary_emb.freqs
-    model.rotary_emb.register_buffer("freqs", freqs)
+    freqs = llm.rotary_emb.freqs.data
+    del llm.rotary_emb.freqs
+    llm.rotary_emb.register_buffer("freqs", freqs)
+    model, prefix, ignored = llm, "", None
+    if a.vlm_ckpt:
+        model = build_vlm(llm, a.vlm_ckpt)
+        prefix = "llm."
+        # The frozen vision side stays out of FSDP: plain bf16 on every rank
+        ignored = {p for n, p in model.named_parameters() if not n.startswith("llm.")}
     model.to(dev)
     mp = MixedPrecisionPolicy(param_dtype=torch.bfloat16, reduce_dtype=torch.float32)
-    for blk in model.layers:
+    for blk in llm.layers:
         fully_shard(blk, mp_policy=mp)
-    fully_shard(model, mp_policy=mp)
+    fully_shard(model, mp_policy=mp, ignored_params=ignored)
     opt = build_muon_optimizer(
-        model, model.config, muon_lr=PRETRAIN_MUON_LR * a.lr_mult, muon_wd=a.muon_wd,
+        llm, llm.config, muon_lr=PRETRAIN_MUON_LR * a.lr_mult, muon_wd=a.muon_wd,
         adamw_lr=PRETRAIN_ADAMW_LR * a.lr_mult, adamw_wd=a.adamw_wd, betas=(0.9, 0.95),
         eps=1e-8, compile_update=False, verbose=rank == 0)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1.0, (s + 1) / a.warmup))
@@ -382,7 +457,7 @@ def main() -> None:
 
     def save_checkpoint(step: int) -> None:
         d = os.path.join(a.out, f"step_{step}")
-        save_weights(model, keys, d, rank)
+        save_weights(model, keys, d, rank, prefix)
         if rank == 0:
             for fn in ("config.json", "generation_config.json"):
                 if os.path.exists(os.path.join(a.init, fn)):
@@ -423,7 +498,7 @@ def main() -> None:
         else:
             sched.step()
         t2 = time.time()
-        save_weights(model, keys, shm, rank)
+        save_weights(model, keys, shm, rank, prefix)
         t3 = time.time()
         if ro is not None:
             do_eval = a.eval_every > 0 and ((step + 1) % a.eval_every == 0 or last)

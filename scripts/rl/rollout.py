@@ -195,21 +195,10 @@ class Server:
         self.llm.reset_prefix_cache()
 
 
-def main() -> None:
-    p = argparse.ArgumentParser()
-    p.add_argument("--model", required=True, help="vLLM model folder (vllm_plugin/convert.py)")
-    p.add_argument("--port", type=int, required=True)
-    p.add_argument("--server", default="0/1", help="index/count, for the eval-set shard")
-    p.add_argument("--seed", type=int, default=0)
-    p.add_argument("--mix", default="gsm8k=0.35,math=0.45,mbpp=0.2")
-    p.add_argument("--gpu-mem", type=float, default=0.85)
-    p.add_argument("--max-model-len", type=int, default=4096)
-    p.add_argument("--grade-procs", type=int, default=16)
-    a = p.parse_args()
-
+def serve(server, port: int) -> None:
+    """Answer grpo.py's commands (see the module doc) on 127.0.0.1:<port>."""
     from multiprocessing.connection import Listener
-    server = Server(a)
-    with Listener(("127.0.0.1", a.port), authkey=b"grpo") as lst, lst.accept() as conn:
+    with Listener(("127.0.0.1", port), authkey=b"grpo") as lst, lst.accept() as conn:
         conn.send(("ready", None))
         while True:
             cmd, arg = conn.recv()
@@ -227,6 +216,20 @@ def main() -> None:
                 raise ValueError(cmd)
             conn.send((out, time.time() - t0))
     server.pool.shutdown()
+
+
+def main() -> None:
+    p = argparse.ArgumentParser()
+    p.add_argument("--model", required=True, help="vLLM model folder (vllm_plugin/convert.py)")
+    p.add_argument("--port", type=int, required=True)
+    p.add_argument("--server", default="0/1", help="index/count, for the eval-set shard")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--mix", default="gsm8k=0.35,math=0.45,mbpp=0.2")
+    p.add_argument("--gpu-mem", type=float, default=0.85)
+    p.add_argument("--max-model-len", type=int, default=4096)
+    p.add_argument("--grade-procs", type=int, default=16)
+    a = p.parse_args()
+    serve(Server(a), a.port)
 
 
 if __name__ == "__main__":
