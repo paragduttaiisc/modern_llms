@@ -51,6 +51,7 @@ Multi-head Latent Attention, Mixture of Experts, the Muon optimizer, multi-token
 | 🌀 | **RoPE + SwiGLU + RMSNorm** | Rotary embeddings on a dedicated slice of each head, gated SwiGLU (or GELU / squared ReLU) feed-forward, pre-norm blocks |
 | 🧩 | **Scales to billions** | DDP, or ZeRO-2 via FSDP2 with pure-bf16 weights and fp32 optimizer state, plus optional activation checkpointing |
 | 📦 | **vLLM, MLX + NVFP4** | A vLLM plugin with the compressed MLA cache, 4-bit NVFP4 checkpoints and an optional FP8 KV cache: the 2.7B MoE runs on an 8 GB laptop GPU with a 280k-token KV cache; an MLX port runs it on Apple GPUs (6-bit: near lossless at 1.65× bf16 speed) |
+| 🔧 | **LoRA** | Low-rank adapters on attention and on every MoE expert, merged into an ordinary checkpoint afterwards; with 5–20% of a task's data the model learns text-to-SQL, medical QA and robot spatial reasoning (EmbSpatial 34 → 67%) |
 | 📈 | **Built-in evaluation** | Validation perplexity and HellaSwag accuracy during training; logs to WandB or TensorBoard |
 
 ## 🧱 Architecture
@@ -635,6 +636,92 @@ INT here is round-to-nearest affine quantization (`mx.quantize`, group 64 unless
 - The M5's Neural Accelerators speed up 16-bit and INT8 matrix multiplies; macOS 27 adds FP4 types (including MXFP4) to Metal, but whether any shipping chip runs them in hardware hasn't been shown.
 - MLX also runs NVFP4 W4A4 exports (activations quantized with `mx.qqmm`), with the same accuracy as on the GPU.
 
+## 🔧 LoRA adaptation
+
+A foundation model should pick up a new task from a small amount of data. To test that, the 2.7B MoE (0.85B active parameters), after SFT and RL, was fine-tuned with LoRA on four tasks it was never trained on. Each run used only 5%, 10% or 20% of the task's training set.
+
+```bash
+python scripts/lora/prepare_tasks.py                      # chat-format train/test files per task
+scripts/lora/run_lora.sh spider 0,1                       # 5 / 10 / 20 % runs + evals on two GPUs
+python scripts/lora/eval_tasks.py --model <vLLM folder> --task spider --output spider.json
+```
+
+**How it works (`utils/lora.py`):**
+- **Adapters on the weights themselves.** The adapters are added as weight parametrizations, `W → W + (α/r)·B·A`. Nothing in the model code changes, and they cover the 3-D MoE expert weights (one adapter per expert) as well as attention.
+- **Merged for evaluation.** After training, the adapters are folded back into the weights. The result is an ordinary checkpoint, so vLLM, lm-eval and the VLM benchmarks run on it unchanged.
+- **Setup:** rank 16, α = 32, on every attention matrix and every expert. That is 39.8M trainable parameters, 1.5% of the model. AdamW at 2e-4, 3 epochs, 16 conversations per step, packed windows, loss on the answer only, 2 A100s per task.
+
+**The tasks:**
+- **Spider:** text to SQL. The prompt holds the database schema; scored by running the SQL and comparing results, on the 1,034 dev questions.
+- **MedMCQA:** medical entrance-exam questions with 4 options, scored on the 4,183 validation questions.
+- **APIBench (Gorilla):** pick the right HuggingFace, TorchHub or TF Hub model for a request, scored on 1,785 questions.
+- **EmbSpatial:** spatial relations in indoor robot scenes, 4 options. It trains on EmbSpatial-SFT (MP3D scenes only) and is tested on EmbSpatial-Bench (MP3D, ScanNet and AI2-THOR), so 2 of the 3 test scene types are never seen in training. This task uses the VLM.
+
+**Accuracy (%) with 0–20% of the training data:**
+
+| Task | Base (0%) | 5% | 10% | 20% | Qwen3, zero-shot |
+|---|---|---|---|---|---|
+| Spider (execution) | 21.3 | 27.7 | 33.8 | **41.2** | 38.7 (0.6B) |
+| MedMCQA | 29.4 | 34.3 | 35.5 | **38.8** | 31.0 (0.6B) |
+| APIBench | 0.1 | 24.3 | 27.7 | **29.4** | 0.2 (0.6B) |
+| EmbSpatial | 33.9 | 48.8 | 50.0 | **67.3** | 68.9 (VL-2B) |
+
+Training examples and time per 20% run:
+
+| Task | Examples (20%) | Time |
+|---|---|---|
+| Spider | 1,400 | 4 min |
+| MedMCQA | 36,564 | 117 min |
+| APIBench | 2,992 | 9 min |
+| EmbSpatial | 5,095 | 17 min |
+
+**What the numbers show:**
+- **Every task improves with as little as 5% of the data**, and the gains keep growing with more.
+- **Spider and MedMCQA overtake Qwen3-0.6B**, a dense model pretrained on about 36T tokens (over 300× our ~110B). The larger Qwen3-1.7B does better still on Spider, at 58.7 zero-shot.
+- **EmbSpatial goes from 34 to 67%**, level with Qwen3-VL-2B. The gain is the same on the scene types never seen in training (ScanNet 67.5, AI2-THOR 65.9) as on the trained one (MP3D 68.6), so the model learned the spatial skill, not the scenes.
+- **APIBench needs memory, not skill.** The answer has to name an exact model ID.
+  - TF Hub has 58 distinct APIs, each with many training examples; LoRA learns them (68% at 20%).
+  - HuggingFace has 844 and TorchHub 94. At 20% most appear once or not at all in training: accuracy is 8% / 2% on APIs seen in training, and about 0% on unseen ones.
+  - A larger LoRA can't fix a catalogue the model has never read; retrieving the API documentation at question time can, which is Gorilla's own fix and the next step (RAG).
+
+**Comparison models and scoring:**
+- **Qwen3-0.6B** (dense) is smaller than both our total and our active parameter count. The smallest Qwen3 vision model is 2B.
+- **Each model uses its own chat template, with thinking off,** and is scored the same way.
+- **Letter answers:** when a model reasons before giving its letter, the final letter counts, for our base model and Qwen alike.
+- **APIBench prompts name the hub** ("Use an API from Hugging Face."), because Gorilla trains one model per hub.
+
+### Our VLM vs. Qwen3-VL-2B
+
+The general vision benchmarks put the low-data results in context. Below is our VLM after grounding RL, next to Qwen3-VL-2B (dense, 2B), both scored by `scripts/vlm/eval_vlm.py`'s scorers. `scripts/vlm/eval_external_vlm.py` runs the suite on any Hugging Face VLM:
+- **Native formats for Qwen.** Boxes and points are requested in Qwen's JSON format; its coordinates use the same 0–1000 grid as ours, so they are converted before scoring.
+- **Room to reason.** Qwen often reasons before answering multiple-choice questions, so it gets up to 1,024 tokens there and is scored on its final letter.
+- **Image resolution:** each model sees images at its own native resolution.
+
+| Benchmark | Ours | Qwen3-VL-2B |
+|---|---|---|
+| MMMU (val) | 30.4 | 43.0 |
+| MMBench (en dev) | 62.6 | 84.2 |
+| ScienceQA (img) | 70.5 | 88.9 |
+| CV-Bench | 55.5 | 79.7 |
+| TextVQA | 49.4 | 80.8 |
+| ChartQA | 49.2 | 80.1 |
+| DocVQA (ANLS) | 28.3 | 91.1 |
+| OCRBench | 47.9 | 76.2 |
+| POPE (F1) | 85.3 | 89.0 |
+| RefCOCO val / testA / testB | 38.7 / 41.5 / 34.3 | 88.6 / 90.8 / 84.0 |
+| Where2Place | 24.1 | 47.0 |
+| ERQA | 31.8 | 36.2 |
+| RoboSpatial-Home | 44.8 | 54.9 |
+| EmbSpatial-Bench (no LoRA) | 33.8 | 68.9 |
+| Robo2VLM (test) | **75.7** | 54.3 |
+| RoboRefIt testA / testB | 30.8 / 22.3 | 77.4 / 79.5 |
+
+**What this comparison shows:**
+- **Qwen3-VL-2B is far ahead on general vision.** That's the expected cost of scale: it is a 2B dense model trained on far more image-text data, while our vision side sees each image as one 384×384 crop and 144 tokens. That limit hurts most on documents and small text (DocVQA, OCRBench) and on fine localization (RefCOCO, RoboRefIt).
+- **Robo2VLM is the exception.** It is a held-out split of one of our training sources, and the only row where we lead.
+- **Low-data fine-tuning closes the gap on a new skill:** on EmbSpatial, 5k examples and 17 minutes of LoRA bring the model from 33.8 to 67.3, level with Qwen3-VL-2B.
+- The internal held-out sets that score our own answer format (RoboVQA, ShareRobot planning, ERQA-val, robot tool calls) are left out of this table.
+
 ## 📊 Evaluation and logging
 
 At every eval interval, the trainer reports:
@@ -692,6 +779,8 @@ Training logs the total loss and its parts (`lm_loss`, `mtp_loss`, `router_loss`
 - [x] **NVFP4 quantization**: weight-only (W4A16) and weights + activations (W4A4) checkpoints for vLLM on Blackwell GPUs (W4A16 also on Ampere via Marlin), with an accuracy simulation and an INT4 comparison
 - [x] **FP8 KV cache** for vLLM: 1.7× more context in the same memory at the same speed
 - [x] **MLX port** for Apple GPUs through mlx-lm: per-component INT/FP8/FP4 weights, FP8 cache, measured format sweep
+- [x] **GRPO with verifiable rewards**: FSDP2 trainer with vLLM rollout servers, for math and code (text) and for grounding and pointing (VLM)
+- [x] **LoRA**: adapters on attention and MoE experts, low-data adaptation to new tasks, compared with Qwen3
 
 </details>
 
@@ -709,9 +798,8 @@ Training logs the total loss and its parts (`lm_loss`, `mtp_loss`, `router_loss`
   - early exit for easy tokens,
   - few-loop drafts verified by full loops for self-speculative decoding.
 - [ ] **Engrams**: a learnable external key-value memory for retrieval beyond the context window.
-- [ ] **Preference optimization**: RLHF / DPO / GRPO.
-- [ ] **LoRA**: low-rank adapters for efficient fine-tuning.
-- [ ] **RAG**: retrieval from a vector database.
+- [ ] **Preference optimization**: DPO.
+- [ ] **RAG**: retrieval from a vector database, starting with API documentation (APIBench) and code search over large repositories.
 
 </details>
 

@@ -114,12 +114,20 @@ def main() -> None:
     bench = a.bench_dir or os.path.join(ROOT, ev.BENCH)
     tasks = a.tasks.split(",") if a.tasks else [t for t in ev.TASKS if t not in SKIP]
     llm = LLM(model=a.model, dtype="bfloat16", max_model_len=a.max_model_len,
-              gpu_memory_utilization=a.gpu_mem, seed=0, limit_mm_per_prompt={"image": 8},
+              gpu_memory_utilization=a.gpu_mem, seed=0, limit_mm_per_prompt={"image": 16},
               mm_processor_kwargs={"max_pixels": a.max_pixels})
+    # Saved after every task; a rerun skips the tasks already in --output
     metrics: dict[str, float] = {}
     counts: dict[str, int] = {}
-    recs_out = []
+    preds_path = a.output.replace(".json", "") + ".preds.jsonl"
+    if os.path.exists(a.output):
+        with open(a.output) as f:
+            prev = json.load(f)
+        metrics, counts = prev["vlm_metrics"], prev["counts"]
+    os.makedirs(os.path.dirname(os.path.abspath(a.output)), exist_ok=True)
     for task in tasks:
+        if task in counts:
+            continue
         loader, max_new = ev.TASKS[task]
         exs = [ex for _, ex in zip(range(a.limit or 10**9), loader(bench), strict=False)]
         if not exs:
@@ -146,14 +154,12 @@ def main() -> None:
         m = ev.aggregate(task, recs)
         metrics.update(m)
         counts[task] = len(recs)
-        recs_out += recs
+        with open(preds_path, "a") as f:
+            f.writelines(json.dumps(r) + "\n" for r in recs)
+        with open(a.output, "w") as f:
+            json.dump({"vlm_metrics": metrics, "counts": counts, "ckpt": a.model}, f, indent=1)
         main_k = next((k for k in m if k.startswith(task)), None)
         print(f"{task}: n={len(recs)} {main_k}={m.get(main_k)} ({time.time() - t0:.0f} s)", flush=True)
-    os.makedirs(os.path.dirname(os.path.abspath(a.output)), exist_ok=True)
-    with open(a.output, "w") as f:
-        json.dump({"vlm_metrics": metrics, "counts": counts, "ckpt": a.model}, f, indent=1)
-    with open(a.output.replace(".json", "") + ".preds.jsonl", "w") as f:
-        f.writelines(json.dumps(r) + "\n" for r in recs_out)
 
 
 if __name__ == "__main__":
