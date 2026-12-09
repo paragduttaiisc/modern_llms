@@ -19,7 +19,8 @@ with "/" replaced by "__"):
     4-option medical entrance-exam questions; answer = the option letter.
   - apibench: gorilla-llm/APIBench, HuggingFace + TorchHub + TensorFlow Hub
     (train 15,218 / eval 1,785): an instruction -> Gorilla's answer
-    (<<<domain>>>, <<<api_call>>>, <<<api_provider>>>, explanation, code).
+    (<<<domain>>>, <<<api_call>>>, <<<api_provider>>>, explanation, code);
+    the question ends with "Use an API from <hub>.".
     Scored on the API called (eval_tasks.api_key).
   - embspatial: train = EmbSpatial-SFT (25,477 MP3D questions, from
     Phineas476/EmbSpatial-Bench's embspatial_sft.json), test = EmbSpatial-Bench
@@ -118,6 +119,11 @@ def medmcqa(raw: str) -> tuple[list, list]:
 
 
 # ---------------------------------------------------------------- apibench
+# Gorilla trains one model per hub; with one model for all three, the
+# question has to say which hub to use (otherwise a Hugging Face question is
+# often answered with a TF Hub model)
+HUB_NAMES = {"huggingface": "Hugging Face", "torchhub": "PyTorch Hub",
+             "tensorflow": "TensorFlow Hub"}
 TORCHHUB_KEYS = ("domain", "api_call", "api_provider", "explanation", "code")
 
 
@@ -166,8 +172,9 @@ def apibench(raw: str) -> tuple[list, list]:
                     instr = instr.replace("###Instruction:", "").strip()
                 if train and "<<<api_call>>>" not in output:
                     continue  # ~250 HF/TF rows without an API call (refusals, notes)
+                q = f"{instr}\nUse an API from {HUB_NAMES[hub]}."
                 out.append({"id": f"apibench_{hub}_{split}_{i}",
-                            "messages": conv(instr, output.strip() if train else None),
+                            "messages": conv(q, output.strip() if train else None),
                             "ref": {"hub": hub, "api_call": it["api_call"],
                                     "provider": it["provider"]}})
         return out

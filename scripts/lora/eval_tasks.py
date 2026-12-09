@@ -21,7 +21,14 @@ Scoring:
     <<<api_call>>> (or anywhere in the answer, when it has no such field:
     the base model doesn't know Gorilla's format). `call_format` = share of
     answers with an <<<api_call>>> field.
-EmbSpatial (VLM) is scored by scripts/vlm/eval_vlm.py --tasks embspatial.
+  - embspatial: the answer's letter equals the key (only with --external;
+    our VLM is scored by scripts/vlm/eval_vlm.py --tasks embspatial, which
+    uses the same prompt and letter rule). Also by scene source.
+
+--external: a Hugging Face model (e.g. Qwen3-1.7B, Qwen3-VL-2B-Instruct) for
+comparison. The same user turns go through vLLM's `chat()` with the model's
+own chat template (thinking off where the template has the switch; images as
+data URLs), the model's own stop tokens, same scorers.
 """
 import argparse
 import collections
@@ -36,7 +43,7 @@ from concurrent.futures import ProcessPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, "..", ".."))
-MAX_TOKENS = {"spider": 256, "medmcqa": 256, "apibench": 512}
+MAX_TOKENS = {"spider": 256, "medmcqa": 256, "apibench": 512, "embspatial": 64}
 SQL_DB = "data/lora_raw/HAL-9001__spider-databases/spider_data/database"
 
 
@@ -122,12 +129,25 @@ def api_key(hub: str, api_call: str) -> str | None:
 
 def api_score(ref: dict, pred: str) -> dict:
     key = api_key(ref["hub"], ref["api_call"])
-    m = re.search(r"<<<api_call>>>:\s*(.*?)(?:,\s*<<<|$)", pred, re.DOTALL)
+    m = re.search(r"<<<api_call>>>:\s*(.*?)(?:,?\s*<<<|$)", pred, re.DOTALL)
     call = m.group(1) if m else pred
     got = set(QUOTED.findall(call))
     norm = (lambda s: s.rstrip("/").lower()) if ref["hub"] == "tensorflow" else (lambda s: s)
     ok = key is not None and norm(key) in {norm(s) for s in got}
     return {"acc": float(ok), "call_format": float(m is not None)}
+
+
+def openai_messages(row: dict) -> list[dict]:
+    """A test row's user turn for LLM.chat (images as JPEG data URLs)."""
+    out = []
+    for m in row["messages"]:
+        c = m["content"]
+        if isinstance(c, list):
+            c = [{"type": "image_url",
+                  "image_url": {"url": "data:image/jpeg;base64," + row["images"][p["index"]]}}
+                 if p["type"] == "image" else p for p in c]
+        out.append({"role": m["role"], "content": c})
+    return out
 
 
 # ------------------------------------------------------------------- main
@@ -140,23 +160,31 @@ def main() -> None:
     p.add_argument("--limit", type=int, default=None)
     p.add_argument("--gpu-mem", type=float, default=0.85)
     p.add_argument("--max-model-len", type=int, default=8192)
+    p.add_argument("--external", action="store_true",
+                   help="a Hugging Face model: its own chat template via LLM.chat")
     a = p.parse_args()
     task_dir = a.task_dir or os.path.join(ROOT, "data", "LoRA", a.task)
     with open(os.path.join(task_dir, "test.jsonl")) as f:
         rows = [json.loads(line) for line in f][:a.limit]
 
-    from transformers import AutoTokenizer
     from vllm import LLM, SamplingParams
-    render_text = _chat()
-    tok = AutoTokenizer.from_pretrained(a.model)
-    prompts = [tok(render_text(r["messages"], add_generation_prompt=True)[0],
-                   add_special_tokens=False)["input_ids"] for r in rows]
     llm = LLM(model=a.model, dtype="bfloat16", max_model_len=a.max_model_len,
-              gpu_memory_utilization=a.gpu_mem, seed=0)
-    stop = [tok.convert_tokens_to_ids("<|im_end|>"), tok.convert_tokens_to_ids("<|endoftext|>")]
-    sp = SamplingParams(temperature=0.0, max_tokens=MAX_TOKENS[a.task], stop_token_ids=stop)
+              gpu_memory_utilization=a.gpu_mem, seed=0,
+              limit_mm_per_prompt={"image": 1} if a.task == "embspatial" else None)
     t0 = time.time()
-    outs = llm.generate([{"prompt_token_ids": ids} for ids in prompts], sp, use_tqdm=False)
+    if a.external:
+        sp = SamplingParams(temperature=0.0, max_tokens=MAX_TOKENS[a.task])
+        outs = llm.chat([openai_messages(r) for r in rows], sp, use_tqdm=False,
+                        chat_template_kwargs={"enable_thinking": False})
+    else:
+        from transformers import AutoTokenizer
+        render_text = _chat()
+        tok = AutoTokenizer.from_pretrained(a.model)
+        prompts = [tok(render_text(r["messages"], add_generation_prompt=True)[0],
+                       add_special_tokens=False)["input_ids"] for r in rows]
+        stop = [tok.convert_tokens_to_ids("<|im_end|>"), tok.convert_tokens_to_ids("<|endoftext|>")]
+        sp = SamplingParams(temperature=0.0, max_tokens=MAX_TOKENS[a.task], stop_token_ids=stop)
+        outs = llm.generate([{"prompt_token_ids": ids} for ids in prompts], sp, use_tqdm=False)
     gen_time = time.time() - t0
     preds = [o.outputs[0].text.strip() for o in outs]
 
@@ -165,7 +193,7 @@ def main() -> None:
             scores = list(ex.map(spider_score, [(r["ref"]["db_id"], r["ref"]["query"], pr)
                                                 for r, pr in zip(rows, preds, strict=True)],
                                  chunksize=8))
-    elif a.task == "medmcqa":
+    elif a.task in ("medmcqa", "embspatial"):
         scores = [{"acc": float(letter(pr) == r["ref"]["answer"]),
                    "format": float(letter(pr) is not None)} for r, pr in zip(rows, preds, strict=True)]
     else:
@@ -176,7 +204,7 @@ def main() -> None:
                  "skipped": len(rows) - len(used), "gen_time": gen_time}
     for k in sorted({k for _, s in used for k in s}):
         res[k] = sum(s.get(k, 0.0) for _, s in used) / len(used)
-    group = {"apibench": "hub", "medmcqa": "subject"}.get(a.task)
+    group = {"apibench": "hub", "medmcqa": "subject", "embspatial": "source"}.get(a.task)
     if group:
         by = collections.defaultdict(list)
         for r, s in used:
