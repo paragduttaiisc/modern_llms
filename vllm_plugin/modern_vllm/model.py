@@ -317,6 +317,12 @@ class ModernForCausalLM(nn.Module):
         for name, w in weights:
             if name == "tok_emb_table.weight":
                 put("model.embed_tokens.weight", w)
+                # vLLM's in-place reload (`reload_weights`) rebuilds every
+                # layer on its own, so the tied lm_head then has a weight of
+                # its own. Left unloaded, it is copied (uninitialized) into
+                # the shared embedding storage, which zeroed the embedding.
+                if "lm_head.weight" in params:
+                    put("lm_head.weight", w)
             elif name == "lm_head.weight":
                 continue  # tied to the embedding
             elif name == "lm_head.bias":
@@ -336,7 +342,23 @@ class ModernForCausalLM(nn.Module):
                     v_up[i] = w
                 elif any(rest.startswith(m) for m in moe_prefix):
                     src = next(m for m in moe_prefix if rest.startswith(m))
-                    n, p = experts_param(i, moe_prefix[src] + rest[len(src):])
+                    suffix = rest[len(src):]
+                    n, p = experts_param(i, moe_prefix[src] + suffix)
+                    if suffix == "weight" and hasattr(p, "weight_loader"):
+                        # bf16 experts go through FusedMoE's per-expert
+                        # loader: vLLM's in-place reload only sees weights
+                        # loaded by a weight_loader, and a direct copy left
+                        # the experts at their old values.
+                        assert w.shape == p.shape, (name, tuple(w.shape), tuple(p.shape))
+                        h = w.shape[1] // 2
+                        for e in range(w.shape[0]):
+                            if src == "ffn.gate_up_":
+                                p.weight_loader(p, w[e, :h], n, shard_id="w1", expert_id=e)
+                                p.weight_loader(p, w[e, h:], n, shard_id="w3", expert_id=e)
+                            else:
+                                p.weight_loader(p, w[e], n, shard_id="w2", expert_id=e)
+                        loaded.add(n)
+                        continue
                     if w.dim() == 1 and p.dim() == 2:  # [E] -> [E, shards]
                         w = w[:, None].expand(p.shape)
                     assert w.shape == p.shape, (name, tuple(w.shape), tuple(p.shape))

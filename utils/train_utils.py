@@ -171,6 +171,167 @@ class MuonFP32State(Muon):
                     p.copy_(p32)
 
 
+def build_muon_optimizer(
+    model: torch.nn.Module,
+    config,
+    *,
+    muon_lr: float,
+    muon_wd: float,
+    adamw_lr: float,
+    adamw_wd: float,
+    betas: tuple[float, float],
+    eps: float,
+    compile_update: bool = True,
+    claimed: set[int] | None = None,
+    extra_groups: list[dict] | None = None,
+    verbose: bool = False,
+) -> "MuonFP32State":
+    """One Muon optimizer whose param groups use Muon or AdamW.
+
+    Muon (MomentUm Orthogonalized by Newton-Schulz) replaces each 2-D
+    weight's momentum-averaged gradient by its nearest semi-orthogonal
+    matrix, an update with all singular values equal. It suits hidden
+    weight matrices; embeddings, the LM head (tied to the embeddings),
+    routers, mHC projections, norm gains and biases keep AdamW.
+
+    Params are routed by name and shape, so a new module must be checked
+    against these rules (`verbose` prints the split):
+      - 3-D params (stacked MoE expert weights `[E, out, in]`): Muon with
+        `flatten=False`, i.e. each expert's matrix orthogonalized alone;
+      - `q_proj` / `k_up` / `v_up` weights: head-wise Muon, the rows
+        split into one block per attention head (`split_sizes`) and each
+        block orthogonalized separately;
+      - other 2-D weights: Muon, unless the name contains `router`,
+        `mhc`, `emb` or `lm_head`;
+      - everything else: AdamW, with weight decay for >= 2-D params and
+        without for 1-D params (norm gains, biases).
+
+    `config` is the `ModelConfig` (head counts and sizes). Params whose `id`
+    is in `claimed` skip the rules; `extra_groups` (muonium group dicts) are
+    appended. `compile_update=False` for FSDP2 (see `MuonFP32State`).
+    """
+    claimed = claimed or set()
+    extra_groups = extra_groups or []
+    muon_2d_params = []
+    muon_q_params = []
+    muon_k_up_params = []
+    muon_v_up_params = []
+    muon_3d_params = []
+    adamw_decay_params = []
+    adamw_nodecay_params = []
+
+    n_heads = config.num_attention_heads
+    head_dim = config.sa_head_size
+    rope_dim = config.rope_size
+    nope_dim = head_dim - rope_dim
+
+    # Row counts per head of each attention up-projection. `q_proj` rows
+    # are [head 0 | head 1 | ...], each head_dim wide (nope + rope); `k_up`
+    # only produces the nope part of K (the rope part comes from
+    # `kv_down`); `v_up` gives full-width V heads.
+    q_split_sizes = (head_dim,) * n_heads
+    k_up_split_sizes = (nope_dim,) * n_heads
+    v_up_split_sizes = (head_dim,) * n_heads
+
+    for name, p in model.named_parameters():
+        if not p.requires_grad or id(p) in claimed:
+            continue
+
+        is_router = "router" in name.lower()
+        is_mhc = "mhc" in name.lower()
+        is_embedding = "emb" in name.lower()
+        # Match only the LM head; a bare "head" also matches the
+        # attention module name "sa_heads".
+        is_head = "lm_head" in name.lower()
+
+        # Stacked MoE expert weights [E, out, in]: gate_up_weight,
+        # up_weight (GELU/SqReLU), down_weight
+        if p.ndim == 3:
+            muon_3d_params.append(p)
+            continue
+        if p.ndim == 2 and name.lower().endswith("q_proj.weight"):
+            muon_q_params.append(p)
+            continue
+        if p.ndim == 2 and name.lower().endswith("k_up.weight"):
+            muon_k_up_params.append(p)
+            continue
+        if p.ndim == 2 and name.lower().endswith("v_up.weight"):
+            muon_v_up_params.append(p)
+            continue
+        if (
+            p.ndim == 2
+            and not is_router
+            and not is_mhc
+            and not is_embedding
+            and not is_head
+        ):
+            muon_2d_params.append(p)
+            continue
+        if p.ndim >= 2:
+            adamw_decay_params.append(p)
+        else:
+            adamw_nodecay_params.append(p)
+
+    if verbose:
+        def sum_p(params):
+            return sum(p.numel() for p in params)
+
+        print(
+            f"Muon (2D): {len(muon_2d_params)} tensors, "
+            f"{hrn(sum_p(muon_2d_params))} params\n"
+            f"Muon (Q head-wise): {len(muon_q_params)} tensors, "
+            f"{hrn(sum_p(muon_q_params))} params\n"
+            f"Muon (K Up): {len(muon_k_up_params)} tensors, "
+            f"{hrn(sum_p(muon_k_up_params))} params\n"
+            f"Muon (V Up): {len(muon_v_up_params)} tensors, "
+            f"{hrn(sum_p(muon_v_up_params))} params\n"
+            f"Muon (3D): {len(muon_3d_params)} tensors, "
+            f"{hrn(sum_p(muon_3d_params))} params\n"
+            f"AdamW (Decay): {len(adamw_decay_params)} tensors, "
+            f"{hrn(sum_p(adamw_decay_params))} params\n"
+            f"AdamW (No Decay): {len(adamw_nodecay_params)} tensors, "
+            f"{hrn(sum_p(adamw_nodecay_params))} params")
+
+    # Muon groups take `lr` / `wd` from the constructor defaults below;
+    # AdamW groups override them.
+    return MuonFP32State([{
+        "params": muon_2d_params,
+        "algorithm": "muon",
+    }, {
+        "params": muon_q_params,
+        "algorithm": "muon",
+        "split_sizes": q_split_sizes,
+    }, {
+        "params": muon_k_up_params,
+        "algorithm": "muon",
+        "split_sizes": k_up_split_sizes,
+    }, {
+        "params": muon_v_up_params,
+        "algorithm": "muon",
+        "split_sizes": v_up_split_sizes,
+    }, {
+        "params": muon_3d_params,
+        "algorithm": "muon",
+        "flatten": False,
+    }, {
+        "params": adamw_nodecay_params,
+        "algorithm": "adamw",
+        "lr": adamw_lr,
+        # muonium reads "wd"; a "weight_decay" key would be ignored and
+        # the group would get the Muon default (muon_weight_decay).
+        "wd": 0.0,
+    }, {
+        "params": adamw_decay_params,
+        "algorithm": "adamw",
+        "lr": adamw_lr,
+        "wd": adamw_wd,
+    }, *extra_groups], lr=muon_lr, wd=muon_wd,
+    orthogonalization_strategy="newton_schulz", use_cautious_wd=False,
+    adam_betas=betas,
+    adam_eps=eps, is_adamw=True, foreach=None,
+    compile_update=compile_update)
+
+
 class LLMTrainer(Trainer):
     """HF `Trainer` with Muon/AdamW, a cosine schedule, Matryoshka training,
     HellaSwag eval and extra logging (see the module docstring).
@@ -316,25 +477,8 @@ class LLMTrainer(Trainer):
     def create_optimizer(
             self, model: torch.nn.Module | None = None,
     ) -> torch.optim.Optimizer:
-        """Build one Muon optimizer whose param groups use Muon or AdamW.
-
-        Muon (MomentUm Orthogonalized by Newton-Schulz) replaces each 2-D
-        weight's momentum-averaged gradient by its nearest semi-orthogonal
-        matrix, an update with all singular values equal. It suits hidden
-        weight matrices; embeddings, the LM head (tied to the embeddings),
-        routers, mHC projections, norm gains and biases keep AdamW.
-
-        Params are routed by name and shape, so a new module must be checked
-        against these rules (the summary printed on rank 0 shows the split):
-          - 3-D params (stacked MoE expert weights `[E, out, in]`): Muon with
-            `flatten=False`, i.e. each expert's matrix orthogonalized alone;
-          - `q_proj` / `k_up` / `v_up` weights: head-wise Muon, the rows
-            split into one block per attention head (`split_sizes`) and each
-            block orthogonalized separately;
-          - other 2-D weights: Muon, unless the name contains `router`,
-            `mhc`, `emb` or `lm_head`;
-          - everything else: AdamW, with weight decay for >= 2-D params and
-            without for 1-D params (norm gains, biases).
+        """Build the Muon/AdamW optimizer (`build_muon_optimizer` has the
+        param routing rules).
 
         `model` is the prepared model HF passes when it creates the optimizer
         after wrapping the model; otherwise `self.model` is used. Returns the
@@ -342,28 +486,6 @@ class LLMTrainer(Trainer):
         """
         if self.optimizer is not None:
             return self.optimizer
-
-        muon_2d_params = []
-        muon_q_params = []
-        muon_k_up_params = []
-        muon_v_up_params = []
-        muon_3d_params = []
-        adamw_decay_params = []
-        adamw_nodecay_params = []
-
-        n_heads = self._llm.config.num_attention_heads
-        head_dim = self._llm.config.sa_head_size
-        rope_dim = self._llm.config.rope_size
-        nope_dim = head_dim - rope_dim
-
-        # Row counts per head of each attention up-projection. `q_proj` rows
-        # are [head 0 | head 1 | ...], each head_dim wide (nope + rope); `k_up`
-        # only produces the nope part of K (the rope part comes from
-        # `kv_down`); `v_up` gives full-width V heads.
-        q_split_sizes = (head_dim,) * n_heads
-        k_up_split_sizes = (nope_dim,) * n_heads
-        v_up_split_sizes = (head_dim,) * n_heads
-
         # HF passes the prepared (possibly wrapped) model when it delays
         # optimizer creation, e.g. for some FSDP setups. Parameter names keep
         # their substrings either way, so the routing rules still apply.
@@ -371,106 +493,17 @@ class LLMTrainer(Trainer):
         # Subclasses can take params out of the name rules into groups of
         # their own (e.g. the VLM's vision encoders); none by default.
         claimed, extra_groups = self._extra_param_groups(opt_model)
-        for name, p in opt_model.named_parameters():
-            if not p.requires_grad or id(p) in claimed:
-                continue
-
-            is_router = "router" in name.lower()
-            is_mhc = "mhc" in name.lower()
-            is_embedding = "emb" in name.lower()
-            # Match only the LM head; a bare "head" also matches the
-            # attention module name "sa_heads".
-            is_head = "lm_head" in name.lower()
-
-            # Stacked MoE expert weights [E, out, in]: gate_up_weight,
-            # up_weight (GELU/SqReLU), down_weight
-            if p.ndim == 3:
-                muon_3d_params.append(p)
-                continue
-            if p.ndim == 2 and name.lower().endswith("q_proj.weight"):
-                muon_q_params.append(p)
-                continue
-            if p.ndim == 2 and name.lower().endswith("k_up.weight"):
-                muon_k_up_params.append(p)
-                continue
-            if p.ndim == 2 and name.lower().endswith("v_up.weight"):
-                muon_v_up_params.append(p)
-                continue
-            if (
-                p.ndim == 2
-                and not is_router
-                and not is_mhc
-                and not is_embedding
-                and not is_head
-            ):
-                muon_2d_params.append(p)
-                continue
-            if p.ndim >= 2:
-                adamw_decay_params.append(p)
-            else:
-                adamw_nodecay_params.append(p)
-
-        if int(os.environ.get("LOCAL_RANK", 0)) == 0:  # noqa: PLW1508
-            def sum_p(params):
-                return sum(p.numel() for p in params)
-
-            print(
-                f"Muon (2D): {len(muon_2d_params)} tensors, "
-                f"{hrn(sum_p(muon_2d_params))} params\n"
-                f"Muon (Q head-wise): {len(muon_q_params)} tensors, "
-                f"{hrn(sum_p(muon_q_params))} params\n"
-                f"Muon (K Up): {len(muon_k_up_params)} tensors, "
-                f"{hrn(sum_p(muon_k_up_params))} params\n"
-                f"Muon (V Up): {len(muon_v_up_params)} tensors, "
-                f"{hrn(sum_p(muon_v_up_params))} params\n"
-                f"Muon (3D): {len(muon_3d_params)} tensors, "
-                f"{hrn(sum_p(muon_3d_params))} params\n"
-                f"AdamW (Decay): {len(adamw_decay_params)} tensors, "
-                f"{hrn(sum_p(adamw_decay_params))} params\n"
-                f"AdamW (No Decay): {len(adamw_nodecay_params)} tensors, "
-                f"{hrn(sum_p(adamw_nodecay_params))} params")
-
-        # Muon groups take `lr` / `wd` from the constructor defaults below;
-        # AdamW groups override them with the HF TrainingArguments values.
-        self.optimizer = MuonFP32State([{
-            "params": muon_2d_params,
-            "algorithm": "muon",
-        }, {
-            "params": muon_q_params,
-            "algorithm": "muon",
-            "split_sizes": q_split_sizes,
-        }, {
-            "params": muon_k_up_params,
-            "algorithm": "muon",
-            "split_sizes": k_up_split_sizes,
-        }, {
-            "params": muon_v_up_params,
-            "algorithm": "muon",
-            "split_sizes": v_up_split_sizes,
-        }, {
-            "params": muon_3d_params,
-            "algorithm": "muon",
-            "flatten": False,
-        }, {
-            "params": adamw_nodecay_params,
-            "algorithm": "adamw",
-            "lr": self.args.learning_rate,
-            # muonium reads "wd"; a "weight_decay" key would be ignored and
-            # the group would get the Muon default (muon_weight_decay).
-            "wd": 0.0,
-        }, {
-            "params": adamw_decay_params,
-            "algorithm": "adamw",
-            "lr": self.args.learning_rate,
-            "wd": self.args.weight_decay,
-        }, *extra_groups], lr=self.muon_lr, wd=self.muon_weight_decay,
-        orthogonalization_strategy="newton_schulz", use_cautious_wd=False,
-        adam_betas=(self.args.adam_beta1, self.args.adam_beta2),
-        adam_eps=self.args.adam_epsilon, is_adamw=True, foreach=None,
-        # Compiling muonium's update over FSDP2 DTensors stalls or crashes;
-        # see MuonFP32State.
-        compile_update=not self.is_fsdp_enabled)
-
+        self.optimizer = build_muon_optimizer(
+            opt_model, self._llm.config, muon_lr=self.muon_lr,
+            muon_wd=self.muon_weight_decay, adamw_lr=self.args.learning_rate,
+            adamw_wd=self.args.weight_decay,
+            betas=(self.args.adam_beta1, self.args.adam_beta2),
+            eps=self.args.adam_epsilon,
+            # Compiling muonium's update over FSDP2 DTensors stalls or
+            # crashes; see MuonFP32State.
+            compile_update=not self.is_fsdp_enabled,
+            claimed=claimed, extra_groups=extra_groups,
+            verbose=int(os.environ.get("LOCAL_RANK", 0)) == 0)  # noqa: PLW1508
         return self.optimizer
 
     def _extra_param_groups(
