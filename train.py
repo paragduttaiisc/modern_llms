@@ -198,6 +198,13 @@ def main(args: argparse.Namespace):
     # CLI names differ from config names (e.g. --embed-size -> embedding_size,
     # --n-experts -> experts); a new hyperparameter needs an argparse entry,
     # a keyword here and a field in model/config.py.
+    # Engram layers: "auto" = after the first block and after block L/2
+    # (with MTP, L counts the trunk blocks only).
+    engram_layers = []
+    if args.use_engram:
+        n_trunk = args.n_layers - (args.n_future_tokens > 1)
+        engram_layers = [0, n_trunk // 2 - 1] if args.engram_layers == "auto"\
+            else [int(i) for i in args.engram_layers.split(",")]
     model = Model(ModelConfig(
         vocab_size=args.vocab_size,
         block_size=args.block_size,
@@ -227,6 +234,13 @@ def main(args: argparse.Namespace):
         rope_fp32_positions=not args.legacy_rope_positions,
         rope_theta=args.rope_theta,
         qk_norm=not args.no_qk_norm,
+        engram_layers=engram_layers,
+        engram_tables=args.engram_tables,
+        engram_dim=args.engram_dim,
+        engram_frac=args.engram_frac,
+        engram_table_size=args.engram_table_size,
+        engram_gate=args.engram_gate,
+        engram_hash=args.engram_hash,
     ))
     if model.config.draft_vocab_size > 0:
         # Draft vocab of the extra MTP heads = most frequent training tokens.
@@ -433,6 +447,15 @@ if __name__ == "__main__":
     parser.add_argument("--mtp-nested-only", action="store_true", help="Train the extra MTP heads only at the smaller Matryoshka sizes (the full model trains next-token prediction alone)")
     parser.add_argument("--matryoshka-kd-weight", type=float, default=0.0, help="Weight of the KL term distilling each smaller size (all its MTP heads) toward the full model; 0 = off")
     parser.add_argument("--matryoshka-kd-position-frac", type=float, default=0.25, help="Fraction of positions used for the distillation KL")
+    # Engram n-gram memories (model/engram.py)
+    parser.add_argument("--use-engram", action="store_true", help="Add hashed 2/3-gram memories to the residual stream")
+    parser.add_argument("--engram-layers", type=str, default="auto", help="Comma-separated trunk blocks (0-based) after which to add an engram; -1 = after the embedding; auto = 0 and L/2-1")
+    parser.add_argument("--engram-tables", type=int, default=8, help="Hashed tables per n-gram order (max 8)")
+    parser.add_argument("--engram-dim", type=int, default=64, help="Width of each table row")
+    parser.add_argument("--engram-frac", type=float, default=1 / 3, help="All tables together = this fraction of the FFN/expert parameters (1/3: 25%% engram, 75%% FFN)")
+    parser.add_argument("--engram-table-size", type=int, default=0, help="Rows per table (overrides --engram-frac; 0 = from the fraction)")
+    parser.add_argument("--engram-gate", type=str, default="rms", choices=["rms", "none"], help="rms: hidden-state gate + zero-init causal conv (stable); none: conv + projection (first version)")
+    parser.add_argument("--engram-hash", type=str, default="add", choices=["add", "mul"], help="add: (x+p) XOR ...; mul: (x*p) XOR ... (first version)")
     # Scale: memory savings for larger models
     parser.add_argument("--fsdp", action="store_true", help="ZeRO-2 via FSDP2: shard gradients and optimizer state across GPUs (pure bf16 weights)")
     parser.add_argument("--activation-checkpointing", action="store_true", help="Recompute every transformer block in backward to save activation memory")

@@ -14,6 +14,7 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from .attention import packed_attention_mask
 from .config import ModelConfig
+from .engram import Engram, engram_table_size
 from .layer import Block, prefix_rms_norm
 
 
@@ -153,6 +154,7 @@ class Model(PreTrainedModel, GenerationMixin):
                     "vocab_to_draft", torch.full((config.vocab_size,), -100))
                 self.vocab_to_draft[:config.draft_vocab_size] =\
                     torch.arange(config.draft_vocab_size)
+        self.engrams = self._make_engrams(config, n_trunk)
         # Unembedding. Its weight is tied to tok_emb_table (see
         # _tied_weights_keys); the bias is its own parameter.
         self.lm_head = nn.Linear(config.embedding_size, config.vocab_size)
@@ -171,6 +173,43 @@ class Model(PreTrainedModel, GenerationMixin):
         # last training forward, for the trainer's per-size logging.
         self.last_losses_by_frac: dict[float, tuple[
             torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]] = {}
+
+    def _make_engrams(self, config: ModelConfig, n_trunk: int) -> nn.ModuleDict | None:
+        """Engram memories keyed by the trunk layer they follow ("-1" = the
+        embedding), or None. Table rows are sized from the FFN parameters
+        (3-D expert weights for MoE) unless `engram_table_size` is set."""
+        layers = sorted(set(getattr(config, "engram_layers", None) or []))
+        if not layers:
+            return None
+        if any(not -1 <= i < n_trunk for i in layers):
+            raise ValueError(f"engram_layers must be in -1..{n_trunk - 1}")
+        if config.num_residual_streams > 1 or len(config.matryoshka_fracs) > 1:
+            raise NotImplementedError("engrams with mHC or Matryoshka")
+        ffn = sum(p.numel() for layer in self.layers
+                  for p in cast(nn.Module, layer.ffn).parameters()
+                  if config.experts == 1 or p.ndim == 3)
+        rows = config.engram_table_size or engram_table_size(
+            ffn, config.engram_frac, len(layers), config.engram_tables,
+            config.engram_dim)
+        engrams = nn.ModuleDict({str(i): Engram(
+            config.embedding_size, config.engram_tables, config.engram_dim,
+            rows, config.engram_gate, config.engram_hash) for i in layers})
+        tables = sum(p.numel() for e in engrams.values()
+                     for p in e.tables.parameters())  # pyright: ignore[reportAttributeAccessIssue]
+        print(f"engram: {len(layers)} modules after layers {layers}, "
+              f"{config.engram_tables} tables x 2 orders, {rows} rows x "
+              f"{config.engram_dim}; tables {tables:,} params = "
+              f"{tables / ffn:.1%} of FFN ({ffn:,})")
+        return engrams
+
+    def _add_engram(self, key: int, x: torch.Tensor,
+                    input_ids: torch.Tensor | None) -> torch.Tensor:
+        """x + the engram after trunk layer `key` (-1 = embedding), if any."""
+        if self.engrams is None or str(key) not in self.engrams:
+            return x
+        if input_ids is None:
+            raise ValueError("engrams need input_ids")
+        return x + self.engrams[str(key)](input_ids, x)
 
     @torch.no_grad()
     def set_draft_vocab(self, token_ids: torch.Tensor) -> None:
@@ -253,7 +292,12 @@ class Model(PreTrainedModel, GenerationMixin):
         not matched here (e.g. 3-D MoE expert weights) keep the init they
         set themselves.
         """
-        if isinstance(module, nn.Linear):
+        if isinstance(module, nn.Conv1d):
+            if getattr(module, "is_engram_zero_init", False):
+                nn.init.zeros_(module.weight)
+            else:
+                nn.init.xavier_normal_(module.weight)
+        elif isinstance(module, nn.Linear):
             # mHC projections are tagged by MHCRouter. (This used to match any
             # Linear with 4 or 16 outputs, which also caught 4/16-expert
             # routers.)
@@ -361,6 +405,7 @@ class Model(PreTrainedModel, GenerationMixin):
         past_length: int,
         frac: float,
         packed: PackedWindow | None = None,
+        input_ids: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, list[torch.Tensor]]:
         """Run the trunk blocks in order.
 
@@ -377,8 +422,18 @@ class Model(PreTrainedModel, GenerationMixin):
 
         `packed` (training only, no cache) gives every block the RoPE
         positions and attention mask of a packed window.
+
+        `input_ids` [B, T] feed the engram memories (`engram_layers`), which
+        are added to the stream before the first block (-1) and after the
+        listed blocks.
         """
         aux_losses = []
+        if self.engrams is not None:
+            if past_key_values is not None or packed is not None:
+                raise NotImplementedError(
+                    "engrams don't support a KV cache or packed windows "
+                    "(use generate(..., use_cache=False))")
+            x = self._add_engram(-1, x, input_ids)
         position_ids, attn_mask = (packed.position_ids, packed.attn_mask)\
             if packed is not None else (None, None)
         recompute = getattr(self.config, "block_checkpoint", False)\
@@ -407,6 +462,7 @@ class Model(PreTrainedModel, GenerationMixin):
                 )
             if router_loss is not None:
                 aux_losses.append(router_loss)
+            x = self._add_engram(i, x, input_ids)
         return x, aux_losses
 
     def _run_head(
@@ -833,7 +889,8 @@ class Model(PreTrainedModel, GenerationMixin):
         # Number of already-cached tokens = position of the first new token.
         past_length = past_key_values.get_seq_length()\
             if past_key_values is not None else 0
-        x, aux_losses = self._run_trunk(x, cache, past_length, frac, packed)
+        x, aux_losses = self._run_trunk(
+            x, cache, past_length, frac, packed, input_ids)
 
         if (
             labels is not None
@@ -1006,7 +1063,8 @@ class Model(PreTrainedModel, GenerationMixin):
         x = self._embed(input_ids, frac)
         past_length = past_key_values.get_seq_length()\
             if past_key_values is not None else 0
-        x, _ = self._run_trunk(x, past_key_values, past_length, frac)
+        x, _ = self._run_trunk(
+            x, past_key_values, past_length, frac, input_ids=input_ids)
         return [
             self._head_logits(
                 i, self._run_head(i, x, past_key_values, past_length, frac)[0])

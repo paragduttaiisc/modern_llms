@@ -48,7 +48,7 @@ class ModelConfig(PreTrainedConfig):
         n_future_tokens, mtp_loss_weight, mtp_checkpoint, block_checkpoint,
         draft_vocab_size, mtp_position_frac, matryoshka_fracs,
         mtp_nested_only, kd_weight, kd_position_frac, rope_fp32_positions, rope_theta,
-        qk_norm, ff_hidden_exact: see the comments in `__init__`. CLI flags:
+        qk_norm, ff_hidden_exact, engram_*: see the comments in `__init__`. CLI flags:
             --n-future-tokens, --mtp-loss-weight, --no-mtp-checkpoint
             (inverted), --activation-checkpointing, --draft-vocab-size,
             --mtp-position-frac, --matryoshka-fracs (comma-separated),
@@ -89,6 +89,13 @@ class ModelConfig(PreTrainedConfig):
             rope_theta: float = 10000.0,
             qk_norm: bool = False,
             ff_hidden_exact: bool = False,
+            engram_layers: list[int] | None = None,
+            engram_tables: int = 8,
+            engram_dim: int = 64,
+            engram_frac: float = 1 / 3,
+            engram_table_size: int = 0,
+            engram_gate: str = "rms",
+            engram_hash: str = "add",
             **kwargs
     ) -> None:
         super().__init__(**kwargs)
@@ -129,6 +136,19 @@ class ModelConfig(PreTrainedConfig):
         # Use ff_hidden_size as the exact FFN width (no SwiGLU 2/3 + round);
         # set by Matryoshka extraction.
         self.ff_hidden_exact = ff_hidden_exact
+        # Engram n-gram memories (model/engram.py), added to the residual
+        # stream after each listed trunk layer (-1 = right after the
+        # embedding); empty = off. Tables per n-gram order and their row
+        # width; all tables together hold `engram_frac` x the FFN/expert
+        # parameters unless `engram_table_size` (rows per table) is given.
+        # `engram_gate`: "rms" (gated) or "none"; `engram_hash`: "add"/"mul".
+        self.engram_layers: list[int] = list(engram_layers or [])
+        self.engram_tables = engram_tables
+        self.engram_dim = engram_dim
+        self.engram_frac = engram_frac
+        self.engram_table_size = engram_table_size
+        self.engram_gate = engram_gate
+        self.engram_hash = engram_hash
         # Cheaper extra MTP heads (heads 1..n-1; head 0 is never changed):
         # predict over only the `draft_vocab_size` most frequent tokens
         # (0 = full vocab), and compute their training loss on a random

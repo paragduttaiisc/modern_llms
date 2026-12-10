@@ -203,6 +203,7 @@ def build_muon_optimizer(
         block orthogonalized separately;
       - other 2-D weights: Muon, unless the name contains `router`,
         `mhc`, `emb` or `lm_head`;
+      - engram tables and convs (`engrams.*`): AdamW with weight decay;
       - everything else: AdamW, with weight decay for >= 2-D params and
         without for 1-D params (norm gains, biases).
 
@@ -244,6 +245,12 @@ def build_muon_optimizer(
         # attention module name "sa_heads".
         is_head = "lm_head" in name.lower()
 
+        # Engram tables (hashed embeddings) and engram convs: AdamW. Their
+        # projections fall through to the 2-D Muon rule below.
+        if name.startswith("engrams.") and (
+                ".tables." in name or name.endswith("conv.weight")):
+            adamw_decay_params.append(p)
+            continue
         # Stacked MoE expert weights [E, out, in]: gate_up_weight,
         # up_weight (GELU/SqReLU), down_weight
         if p.ndim == 3:
@@ -904,6 +911,12 @@ class LLMTrainer(Trainer):
 
         if "loss" in logs:
             self._log_window_losses(logs)
+            engrams = getattr(self._llm, "engrams", None)
+            if engrams is not None:
+                used = [e.last_table_utilization for e in engrams.values()
+                        if e.last_table_utilization is not None]
+                if used:
+                    logs["engram_table_utilization"] = sum(used) / len(used)
             elapsed = time.time() - self.log_start_time
             if elapsed > 0:
                 current_step = self.state.global_step

@@ -10,6 +10,8 @@ HuggingFace `PreTrainedModel`, extended with modern components.
   compressed (latent) KV cache.
 - `feed_forward.py`: dense FFN (GELU / SqReLU / SwiGLU) and Mixture of
   Experts.
+- `engram.py`: hashed 2/3-gram memories added to the residual stream
+  after chosen layers (dev branch experiment).
 - `hyper_connections.py`: manifold-constrained hyper-connections (mHC),
   multiple residual streams mixed by a doubly stochastic matrix.
 """
