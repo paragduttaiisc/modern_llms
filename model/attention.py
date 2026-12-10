@@ -3,7 +3,7 @@ from typing import cast
 
 import torch
 import torch.nn.functional as F
-from rotary_embedding_torch import RotaryEmbedding, apply_rotary_emb
+from rotary_embedding_torch import RotaryEmbedding
 from rotary_embedding_torch.rotary_embedding_torch import rotate_half
 from torch import nn
 from torch.nn.attention.flex_attention import (
@@ -170,7 +170,6 @@ class MultiHeadedLatentAttention(nn.Module):
             past_key_values: Cache | None = None,
             past_length: int = 0,
             layer_idx: int | None = None,
-            frac: float = 1.0,
             position_ids: torch.Tensor | None = None,
             attn_mask: BlockMask | torch.Tensor | None = None,
     ) -> torch.Tensor:
@@ -184,19 +183,13 @@ class MultiHeadedLatentAttention(nn.Module):
         `layer_idx` (side effect), then the whole cached history is used
         as keys/values.
 
-        `frac` < 1 runs the Matryoshka sub-attention: the input is the
-        first d' = x.shape[-1] dims, and only the first `frac` of the heads
-        and of the KV latent are used. All weights are prefix slices of the
-        full ones (rows are head-major), so every matmul stays a plain GEMM.
-        Head dim and RoPE dim are never nested.
-
         Packed training windows (no cache): `position_ids` [B, T] are the
         RoPE positions (each packed conversation restarts at 0) and
         `attn_mask` (from `packed_attention_mask`) replaces the plain causal
         mask, so conversations don't attend to each other. A `BlockMask`
         runs flex attention, a boolean [B, 1, T, T] mask runs SDPA (needed
         for attention dropout, which flex lacks)."""
-        B, T, d = x.shape
+        B, T, _ = x.shape
         packed = position_ids is not None or attn_mask is not None
         if packed:
             # With a cache only a dense mask over [cache + new] keys works:
@@ -205,57 +198,38 @@ class MultiHeadedLatentAttention(nn.Module):
                 attn_mask is not None and not isinstance(attn_mask, BlockMask)),\
                 "with a KV cache, position_ids need a dense attn_mask"
             assert self.flash, "packed windows need F.scaled_dot_product_attention"
-        n_heads = round(self.num_heads * frac)
-        latent = round(self.kv_latent_dim * frac)
+        n_heads = self.num_heads
 
-        # q: [B, n_heads, T, head_dim], split into its nope and rope parts
-        q = F.linear(x, self.q_proj.weight[:n_heads * self.head_dim, :d])
+        # q: [B, n_heads, T, head_dim], split into its nope and rope parts.
+        # (F.linear on the weights, not the modules: quantize_nvfp4.py hooks
+        # F.linear and matches the weight tensors.)
+        q = F.linear(x, self.q_proj.weight)
         q_nope, q_rope = torch.split(
             q.view(B, T, n_heads, self.head_dim).transpose(1, 2),
             [self.nope_dim, self.rope_dim],
             dim=-1
         )
-        if latent == self.kv_latent_dim:
-            c, k_rope = torch.split(
-                F.linear(x, self.kv_down.weight[:, :d]),
-                [self.kv_latent_dim, self.rope_dim],
-                dim=-1
-            )
-        else:
-            # kv_down rows are [latent | rope]: nest only the latent part
-            c = F.linear(x, self.kv_down.weight[:latent, :d])
-            k_rope = F.linear(x, self.kv_down.weight[self.kv_latent_dim:, :d])
+        c, k_rope = torch.split(
+            F.linear(x, self.kv_down.weight),
+            [self.kv_latent_dim, self.rope_dim],
+            dim=-1
+        )
         # A single rope key "head" [B, 1, T, rope_dim], broadcast to all
         # query heads below (like multi-query attention for this part).
         k_rope = k_rope.view(B, T, 1, self.rope_dim).transpose(1, 2)
 
         # Rotate only the rope slices; the offset gives cached decoding the
         # absolute positions of the new tokens.
-        # [T] absolute positions of the new tokens, static cache only
-        positions: torch.Tensor | None = None
         # Set by Model from config.rope_fp32_positions (False for models
         # trained before the fix, so they keep the rotation they learned).
         fp32 = getattr(rotary_emb, "fp32_positions", False)
-        if getattr(past_key_values, "is_static", False):
-            # Static cache (CUDA-graph decoding, utils/fast_decode.py): the
-            # positions live in a device tensor, so the offset can't be a
-            # Python int.
-            positions = cast(torch.Tensor, past_key_values.positions(T))  # pyright: ignore[reportAttributeAccessIssue, reportOptionalMemberAccess]
-            assert self.flash, "the static cache needs F.scaled_dot_product_attention"
         if position_ids is not None:
             assert fp32, "position_ids need config.rope_fp32_positions"
-            positions = position_ids
         if fp32:
-            pos = positions if positions is not None else past_length\
+            pos = position_ids if position_ids is not None else past_length\
                 + torch.arange(T, device=q_rope.device)
             q_rope = rope_fp32(rotary_emb, q_rope, pos)
             k_rope = rope_fp32(rotary_emb, k_rope, pos)
-        elif positions is not None:
-            # Reproduces rotate_queries_or_keys exactly, including its
-            # positions in the query dtype.
-            freqs = rotary_emb.forward(positions.to(q_rope.dtype))
-            q_rope = apply_rotary_emb(freqs, q_rope)
-            k_rope = apply_rotary_emb(freqs, k_rope)
         else:
             q_rope = rotary_emb.rotate_queries_or_keys(
                 q_rope, offset=past_length)
@@ -273,13 +247,11 @@ class MultiHeadedLatentAttention(nn.Module):
 
         # Re-materialize per-head K (nope part) and V from the latent for
         # every key position: [B, n_heads, T_k, nope_dim / head_dim].
-        k_nope = F.linear(
-            c, self.k_up.weight[:n_heads * self.nope_dim, :latent]).view(
+        k_nope = F.linear(c, self.k_up.weight).view(
             B, T_k, n_heads, self.nope_dim).transpose(1, 2)
         k_rope = k_rope.view(
             B, T_k, 1, self.rope_dim).transpose(1, 2)
-        v = F.linear(
-            c, self.v_up.weight[:n_heads * self.head_dim, :latent]).view(
+        v = F.linear(c, self.v_up.weight).view(
             B, T_k, n_heads, self.head_dim).transpose(1, 2)
 
         q = torch.cat([q_nope, q_rope], dim=-1)
@@ -307,13 +279,7 @@ class MultiHeadedLatentAttention(nn.Module):
             # draft tokens) the mask must be aligned bottom-right instead.
             # A single new token (T == 1) may see the whole cache: no mask.
             attn_mask, is_causal = None, (T > 1)
-            if positions is not None:
-                # The static cache spans its whole capacity; each new token
-                # may see the keys up to and including its own position.
-                attn_mask = torch.arange(T_k, device=q.device)[None, :]\
-                    <= positions[:, None]
-                is_causal = False
-            elif T > 1 and T_k > T:
+            if T > 1 and T_k > T:
                 attn_mask = torch.ones(
                     T, T_k, dtype=torch.bool, device=q.device,
                 ).tril(diagonal=T_k - T)
@@ -337,4 +303,4 @@ class MultiHeadedLatentAttention(nn.Module):
 
         # Concatenate heads back to [B, T, n_heads * head_dim], project to d
         out = out.transpose(1, 2).contiguous().view(B, T, -1)
-        return F.linear(out, self.proj.weight[:d, :n_heads * self.head_dim])
+        return F.linear(out, self.proj.weight)

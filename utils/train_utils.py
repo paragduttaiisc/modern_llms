@@ -9,9 +9,7 @@ to this project:
   everything else, in one `muonium.Muon` optimizer (`create_optimizer`);
 - the LR schedule: linear warmup, cosine decay, then a constant floor
   (`create_scheduler`);
-- Matryoshka training: which nested width each micro-batch trains
-  (`training_step`, `_sample_matryoshka_frac`);
-- evaluation: eval loss of every Matryoshka size plus HellaSwag accuracy
+- evaluation: eval loss (per data group for SFT) plus HellaSwag accuracy
   (`evaluate`, `evaluate_hellaswag`);
 - logging: throughput, loss components, LRs and MoE expert statistics
   (`log`, `_log_window_losses`).
@@ -19,7 +17,6 @@ to this project:
 import copy
 import math
 import os
-import random
 import time
 from typing import Any, cast
 
@@ -192,7 +189,7 @@ def build_muon_optimizer(
     weight's momentum-averaged gradient by its nearest semi-orthogonal
     matrix, an update with all singular values equal. It suits hidden
     weight matrices; embeddings, the LM head (tied to the embeddings),
-    routers, mHC projections, norm gains and biases keep AdamW.
+    routers, norm gains and biases keep AdamW.
 
     Params are routed by name and shape, so a new module must be checked
     against these rules (`verbose` prints the split):
@@ -202,7 +199,7 @@ def build_muon_optimizer(
         split into one block per attention head (`split_sizes`) and each
         block orthogonalized separately;
       - other 2-D weights: Muon, unless the name contains `router`,
-        `mhc`, `emb` or `lm_head`;
+        `emb` or `lm_head`;
       - everything else: AdamW, with weight decay for >= 2-D params and
         without for 1-D params (norm gains, biases).
 
@@ -238,7 +235,6 @@ def build_muon_optimizer(
             continue
 
         is_router = "router" in name.lower()
-        is_mhc = "mhc" in name.lower()
         is_embedding = "emb" in name.lower()
         # Match only the LM head; a bare "head" also matches the
         # attention module name "sa_heads".
@@ -261,7 +257,6 @@ def build_muon_optimizer(
         if (
             p.ndim == 2
             and not is_router
-            and not is_mhc
             and not is_embedding
             and not is_head
         ):
@@ -333,8 +328,7 @@ def build_muon_optimizer(
 
 
 class LLMTrainer(Trainer):
-    """HF `Trainer` with Muon/AdamW, a cosine schedule, Matryoshka training,
-    HellaSwag eval and extra logging (see the module docstring).
+    """HF `Trainer` with Muon/AdamW, a cosine schedule, HellaSwag eval and extra logging (see the module docstring).
 
     Used with `Model` from `model/model.py` and `TokenDataset`. Beyond the
     standard `Trainer` arguments it takes:
@@ -348,15 +342,6 @@ class LLMTrainer(Trainer):
             `args.learning_rate`; both follow the same schedule multiplier.
         muon_weight_decay: weight decay of the Muon groups. The decayed
             AdamW group uses `args.weight_decay`.
-        matryoshka_full_prob: probability that a micro-batch trains the full
-            width (only with more than one `matryoshka_fracs`).
-        matryoshka_full_per_step: make the first micro-batch of every
-            optimizer step full width (see `_sample_matryoshka_frac`).
-        matryoshka_all_sizes: train every width on every micro-batch instead
-            of sampling one.
-        matryoshka_small_prob: with `matryoshka_all_sizes`, the full width
-            still trains on every micro-batch, but each smaller width joins
-            it only with this probability (1.0 = always).
         muon_lr_range: (lo, hi) for a learning-rate range test: the Muon LR
             grows exponentially from lo to hi over the run, while AdamW stays
             at its base LR (no warmup or decay for either). See
@@ -381,10 +366,6 @@ class LLMTrainer(Trainer):
             last_decay_iter: int = 50000,
             muon_lr: float = 0.02,
             muon_weight_decay: float = 0.01,
-            matryoshka_full_prob: float = 0.5,
-            matryoshka_full_per_step: bool = False,
-            matryoshka_all_sizes: bool = False,
-            matryoshka_small_prob: float = 1.0,
             muon_lr_range: tuple[float, float] | None = None,
             anneal_lr_mult: float | None = None,
             anneal_shape: str = "linear",
@@ -396,38 +377,8 @@ class LLMTrainer(Trainer):
     ) -> None:
         super().__init__(*args, **kwargs)
 
-        # Matryoshka: each micro-batch trains one nested width, the full
-        # model with probability `matryoshka_full_prob`, otherwise a smaller
-        # size uniformly. A dedicated RNG seeded identically on every rank
-        # keeps all ranks on the same size (so no rank waits on a bigger one).
-        self.matryoshka_fracs = list(getattr(
-            self._llm.config, "matryoshka_fracs", [1.0]))
-        self.matryoshka_full_prob = matryoshka_full_prob
-        self._matryoshka_rng = random.Random(self.args.seed)
-        # Every optimizer step contains a full-size micro-batch (the first);
-        # the rest are sampled so the overall full share stays at full_prob.
-        # Without it, with 2 micro-batches per step a quarter of the steps
-        # have no full-size gradient, and training diverges at muon_lr 0.02.
-        self.matryoshka_full_per_step = matryoshka_full_per_step
-        self._micro_batch_idx = 0
-        # Alternative to sampling: every micro-batch trains every size on
-        # the same tokens (loss = sum over sizes), so the full model sees
-        # exactly the data and gradient scale of a run without Matryoshka.
-        self.matryoshka_all_sizes =\
-            matryoshka_all_sizes and len(self.matryoshka_fracs) > 1
-        if self.matryoshka_all_sizes and matryoshka_full_per_step:
-            raise ValueError("matryoshka_all_sizes trains every size each "
-                             "micro-batch; don't combine it with "
-                             "matryoshka_full_per_step")
-        if not 0.0 < matryoshka_small_prob <= 1.0:
-            raise ValueError("matryoshka_small_prob must be in (0, 1]")
-        if matryoshka_small_prob < 1.0 and not self.matryoshka_all_sizes:
-            raise ValueError("matryoshka_small_prob needs matryoshka_all_sizes")
-        # Drawn from the same identically seeded RNG as the sampler, so all
-        # ranks include the same widths in every micro-batch.
-        self.matryoshka_small_prob = matryoshka_small_prob
-        # Per-size sums of per-token losses since the last log (see log())
-        self._loss_window: dict[float, dict[str, Any]] = {}
+        # Sums of per-token next-token losses since the last log (see log())
+        self._loss_window: dict[str, Any] = {"n": 0, "lm": None}
 
         self.block_size = block_size
         self.warmup_iters = warmup_iters
@@ -606,81 +557,24 @@ class LLMTrainer(Trainer):
 
         return self.lr_scheduler
 
-    def _sample_matryoshka_frac(self) -> float:
-        """Width fraction for the next training micro-batch.
-
-        Returns 1.0 (full model) with probability `matryoshka_full_prob`,
-        otherwise one of the smaller fractions uniformly at random. Called
-        once per micro-batch on every rank; the shared seed and identical
-        call order give every rank the same sequence of sizes.
-
-        With `matryoshka_full_per_step`, micro-batch 0 of each optimizer
-        step (of k = gradient_accumulation_steps) is always full size, and
-        the other k-1 are full with probability p' chosen so the overall
-        share is unchanged: (1 + (k-1) p') / k = p, i.e.
-        p' = (p k - 1) / (k - 1), clipped at 0. With k = 1 every micro-batch
-        is full size.
-        """
-        smaller = self.matryoshka_fracs[1:]  # sorted descending, [0] == 1.0
-        if not smaller:
-            return 1.0
-        full_prob = self.matryoshka_full_prob
-        if self.matryoshka_full_per_step:
-            k = self.args.gradient_accumulation_steps
-            idx = self._micro_batch_idx % k
-            self._micro_batch_idx += 1
-            if idx == 0:
-                return 1.0
-            full_prob = max(0.0, (full_prob * k - 1) / (k - 1))
-        if self._matryoshka_rng.random() < full_prob:
-            return 1.0
-        return self._matryoshka_rng.choice(smaller)
-
     def training_step(self, model, inputs, *args, **kwargs) -> torch.Tensor:
         """One micro-batch: forward, backward and loss bookkeeping.
 
-        Sets which Matryoshka width(s) the model trains on this micro-batch,
-        runs HF's `training_step` (forward + backward), and always resets the
-        model to full width afterwards, since eval and generation use
-        `model.active_frac`. Then adds the model's per-token loss components
-        (`last_lm_loss`, `last_mtp_losses`) to the logging window and counts
-        the tokens seen by all ranks for the tokens/s metric.
+        Runs HF's `training_step` (forward + backward), then adds the model's
+        per-token next-token loss (`last_lm_loss`) to the logging window and
+        counts the tokens seen by all ranks for the tokens/s metric.
 
         Returns HF's loss for this micro-batch (scaled for gradient
         accumulation, as HF expects).
         """
-        if self.matryoshka_all_sizes:
-            frac = 1.0
-            self._llm.train_fracs = [1.0] + [
-                f for f in self.matryoshka_fracs[1:]
-                if self.matryoshka_small_prob >= 1.0
-                or self._matryoshka_rng.random() < self.matryoshka_small_prob]
-        else:
-            frac = self._sample_matryoshka_frac()
-            self._llm.active_frac = frac
-        try:
-            loss = super().training_step(model, inputs, *args, **kwargs)
-        finally:
-            self._llm.active_frac = 1.0  # (eval/generation)
-            self._llm.train_fracs = []
-        # Sum the per-token losses of this micro-batch into the current
-        # logging window (detached tensors: no GPU sync here).
-        if self.matryoshka_all_sizes:
-            per_size = self._llm.last_losses_by_frac
-        else:
-            mtp = getattr(self._llm, "last_mtp_losses", None)\
-                if getattr(self._llm.config, "n_future_tokens", 1) > 1\
-                else None
-            per_size = {frac: (getattr(self._llm, "last_lm_loss", None), mtp,
-                               None)}
-        for size, (lm, mtp, kd) in per_size.items():
-            window = self._loss_window.setdefault(
-                size, {"n": 0, "lm": None, "mtp": None, "kd": None})
+        loss = super().training_step(model, inputs, *args, **kwargs)
+        # Sum the per-token loss of this micro-batch into the current
+        # logging window (a detached tensor: no GPU sync here).
+        lm = getattr(self._llm, "last_lm_loss", None)
+        if lm is not None:
+            window = self._loss_window
             window["n"] += 1
-            for key, value in (("lm", lm), ("mtp", mtp), ("kd", kd)):
-                if value is not None:
-                    window[key] = value if window[key] is None\
-                        else window[key] + value
+            window["lm"] = lm if window["lm"] is None else window["lm"] + lm
 
         # Assumes every rank gets a batch of the same size, so the global
         # token count is the local one times the world size.
@@ -731,8 +625,7 @@ class LLMTrainer(Trainer):
         mean per-token loss (`return_per_sample_loss=True`), and an example
         counts as correct when candidate 0 has the lowest loss. The loader
         is sharded across ranks by Accelerate and the counts are summed over
-        ranks, so every rank returns the same accuracy. Runs at the model's
-        current `active_frac` (full size when called from `evaluate`).
+        ranks, so every rank returns the same accuracy.
         """
         path = "data/Hellaswag/hellaswag_tokenized.npy"
         if not os.path.exists(path):  # e.g. a local test machine
@@ -784,14 +677,12 @@ class LLMTrainer(Trainer):
         ignore_keys=None,
         metric_key_prefix="eval",
     ):
-        """HF eval loss for every Matryoshka size, plus HellaSwag accuracy.
+        """HF eval loss, plus HellaSwag accuracy.
 
-        Runs HF's `evaluate` at full width (keys `eval_loss`, ...), then once
-        per smaller width with keys `eval_f<size>_*`, then HellaSwag on the
-        full model (`eval_hellaswag_acc`, also logged). The model is left at
-        full width in train mode, and the CUDA cache is emptied at the end.
-        Note that in eval mode `Model` uses only head 0, so eval losses of
-        MTP runs are comparable to dense next-token baselines.
+        Runs HF's `evaluate` (keys `eval_loss`, ...; one per named set for
+        a dict of eval sets), then HellaSwag (`eval_hellaswag_acc`, also
+        logged). The model is left in train mode, and the CUDA cache is
+        emptied at the end.
 
         Returns the merged metrics dict.
         """
@@ -819,20 +710,6 @@ class LLMTrainer(Trainer):
                 ignore_keys=ignore_keys,
                 metric_key_prefix=metric_key_prefix,
             )
-        # Eval loss of every smaller Matryoshka size, logged as
-        # eval_f<size>_loss / eval_f<size>_perplexity
-        for frac in ([] if isinstance(datasets, dict)
-                     else self.matryoshka_fracs[1:]):
-            self._llm.active_frac = frac
-            try:
-                metrics.update(super().evaluate(
-                    eval_dataset=eval_dataset,
-                    ignore_keys=ignore_keys,
-                    metric_key_prefix=f"{metric_key_prefix}_f{frac:g}",
-                ))
-            finally:
-                self._llm.active_frac = 1.0
-
         self._llm.eval()
         hellaswag_acc = self.evaluate_hellaswag()
         self._llm.train()
@@ -849,45 +726,19 @@ class LLMTrainer(Trainer):
         return metrics
 
     def _log_window_losses(self, logs: dict[str, Any]) -> None:
-        """Log the components of HF's `loss` next to it (like router_loss).
+        """Log `lm_loss` next to HF's `loss` (like router_loss).
 
         `loss` (HF) stays the optimized objective averaged over the logging
-        window: it includes the extra MTP heads, the MoE router loss, and,
-        with Matryoshka, every size. Added, as window means of per-token
-        losses:
-          - `lm_loss`: the full model's next-token loss (head 1)
-          - `mtp_loss`: unweighted mean of the extra heads 2..n, so
-            loss ~= lm_loss + mtp_loss_weight * mtp_loss
-                    + router_loss_coef * router_loss
-          - `mtp_loss_<k>`: head k alone (predicts token t+k)
-          - `kd_loss_f<size>`: KL from a nested width to the full model
-            (only with distillation)
-          - `_f<size>` variants of all of these for smaller Matryoshka sizes
-        Window means are averaged over all ranks, like HF's loss. HF calls
-        log() with "loss" on every rank (right after its own all-gather), and
-        every rank trains the same sizes in the same order, so the
-        reductions below line up across ranks.
+        window, which includes the MoE router loss; `lm_loss` is the window
+        mean of the per-token next-token loss, averaged over all ranks like
+        HF's loss (HF calls log() with "loss" on every rank, right after its
+        own all-gather, so the reduction lines up across ranks).
         """
-        window, self._loss_window = self._loss_window, {}
-        for frac, sums in sorted(window.items(), reverse=True):
-            if sums["lm"] is None:
-                continue
-            suffix = "" if frac == 1.0 else f"_f{frac:g}"
-            # [next-token, head 1..n] means of this window, then over ranks
-            means = sums["lm"].reshape(1) if sums["mtp"] is None\
-                else torch.cat([sums["lm"].reshape(1), sums["mtp"]])
-            means = cast(torch.Tensor, self.accelerator.reduce(
-                means.float() / sums["n"], reduction="mean")).tolist()
-            logs[f"lm_loss{suffix}"] = means[0]
-            if len(means) > 2:
-                logs[f"mtp_loss{suffix}"] = sum(means[2:]) / len(means[2:])
-                for i, head_loss in enumerate(means[1:]):
-                    logs[f"mtp_loss_{i + 1}{suffix}"] = head_loss
-            if sums["kd"] is not None:
-                logs[f"kd_loss{suffix}"] = cast(
-                    torch.Tensor, self.accelerator.reduce(
-                        sums["kd"].float() / sums["n"], reduction="mean")
-                ).item()
+        window, self._loss_window = self._loss_window, {"n": 0, "lm": None}
+        if window["lm"] is None:
+            return
+        logs["lm_loss"] = cast(torch.Tensor, self.accelerator.reduce(
+            window["lm"].float() / window["n"], reduction="mean")).item()
 
     def log(self, logs: dict[str, Any], *args, **kwargs) -> None:
         """Add project metrics to HF's logs before they are reported.
@@ -953,8 +804,8 @@ class LLMTrainer(Trainer):
                     adamw_lr = next(iter(adamw_lrs))
                     logs["adamw_lr"] = adamw_lr.item() if type(adamw_lr) == torch.Tensor else adamw_lr
 
-            # Next-token perplexity: from lm_loss, since "loss" can include
-            # MTP heads, router loss and smaller Matryoshka sizes.
+            # Next-token perplexity: from lm_loss, since "loss" includes the
+            # router loss.
             try:
                 logs["perplexity"] = math.exp(logs.get("lm_loss", logs["loss"]))
             except OverflowError:
@@ -964,7 +815,7 @@ class LLMTrainer(Trainer):
             self.log_start_tokens = self.total_tokens
             self.log_start_steps = self.state.global_step
 
-        # eval_loss and Matryoshka eval_f<size>_loss -> *_perplexity
+        # eval_loss (and per-group eval_<name>_loss) -> *_perplexity
         for key in [k for k in logs if k.startswith("eval")
                     and k.endswith("_loss")]:
             try:

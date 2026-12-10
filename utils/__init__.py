@@ -4,11 +4,10 @@
   packed SFT `SFTDataset`, and
   the HellaSwag evaluation dataset.
 - `train_utils`: `LLMTrainer`, a HuggingFace `Trainer` subclass with the
-  Muon/AdamW optimizer, the LR schedule, Matryoshka sampling, HellaSwag eval
-  and extra logging.
+  Muon/AdamW optimizer, the LR schedule, HellaSwag eval and extra logging.
 - `misc_utils`: number formatting for printouts.
-- `spec_decode` (not re-exported here): greedy and MTP self-speculative
-  decoding, used by `infer.py`.
+- `chat`: the chat format (template, renderer, parser).
+- `lora`: LoRA adapters as weight parametrizations.
 """
 from .data_utils import (
     HellaswagDataset,

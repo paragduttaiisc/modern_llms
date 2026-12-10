@@ -1,8 +1,8 @@
 """Pretrain a modern decoder-only language model from scratch.
 
 This is the training entry point. It turns the command-line arguments into a
-`ModelConfig`, builds a `Model` (MLA attention with RoPE, dense or MoE FFNs,
-optional multi-token prediction and Matryoshka nesting), and hands it to
+`ModelConfig`, builds a `Model` (MLA attention with RoPE and QK-norm, dense
+or MoE FFNs), and hands it to
 `LLMTrainer`, a HuggingFace `Trainer` subclass that adds the Muon/AdamW
 optimizer, a warmup + cosine schedule, HellaSwag eval and extra logging.
 Training data is streamed by `TokenDataset` from the pre-tokenized `.npy`
@@ -61,7 +61,7 @@ def main(args: argparse.Namespace):
     Steps: global setup (seeds, matmul precision, torch.compile limits),
     gradient accumulation from the token budget per optimizer step, the
     train/val `TokenDataset`s (skipping shards already seen when resuming),
-    the `Model` (plus its draft vocab for multi-token prediction), and finally
+    the `Model`, and finally
     `LLMTrainer.train()`.
     """
     # Setup
@@ -69,17 +69,6 @@ def main(args: argparse.Namespace):
     # Ampere+ GPUs at a small precision cost.
     torch.set_float32_matmul_precision('medium')
     set_seed(args.seed)
-    matryoshka_fracs = [float(f) for f in args.matryoshka_fracs.split(",")]
-    if len(matryoshka_fracs) > 1:
-        # torch.compile builds one graph per (size, train/eval); raise the
-        # recompile limit so it doesn't silently fall back to eager.
-        for name in ("recompile_limit", "cache_size_limit"):
-            if hasattr(torch._dynamo.config, name):
-                setattr(torch._dynamo.config, name, 64)
-        # Keep the width a Python constant in each graph. Otherwise dynamo
-        # turns it into a symbolic float after a recompile, which crashes
-        # inside the checkpointed MTP heads.
-        torch._dynamo.config.specialize_float = True
     os.environ["WANDB_PROJECT"] = args.wandb_project
     os.environ["WANDB_ENTITY"] = args.wandb_entity
     # Gradient accumulation: one optimizer step should see about
@@ -208,41 +197,16 @@ def main(args: argparse.Namespace):
         kv_latent_size=args.kv_latent_size,
         num_hidden_layers=args.n_layers,
         num_attention_heads=args.n_heads,
-        num_residual_streams=args.n_res_streams,
         experts=args.n_experts,
         active_experts=args.n_active_experts,
         router_loss_coef=args.router_loss_weight,
         non_linearity=args.non_linearity,
         dropout=args.dropout,
-        n_future_tokens=args.n_future_tokens,
-        mtp_loss_weight=args.mtp_loss_weight,
-        mtp_checkpoint=not args.no_mtp_checkpoint,
         block_checkpoint=args.activation_checkpointing,
-        draft_vocab_size=args.draft_vocab_size if args.n_future_tokens > 1 else 0,
-        mtp_position_frac=args.mtp_position_frac,
-        matryoshka_fracs=matryoshka_fracs,
-        mtp_nested_only=args.mtp_nested_only,
-        kd_weight=args.matryoshka_kd_weight,
-        kd_position_frac=args.matryoshka_kd_position_frac,
         rope_fp32_positions=not args.legacy_rope_positions,
         rope_theta=args.rope_theta,
         qk_norm=not args.no_qk_norm,
     ))
-    if model.config.draft_vocab_size > 0:
-        # Draft vocab of the extra MTP heads = most frequent training tokens.
-        # Heads 2..n then unembed only these rows of lm_head and ignore other
-        # targets, which cuts the cost of their vocab projections; head 1
-        # (the normal next-token head) always uses the full vocab. The ids
-        # are stored in model buffers, so checkpoints are self-contained.
-        counts = np.load(args.draft_vocab_file)
-        if len(counts) != args.vocab_size:
-            raise ValueError(f"{args.draft_vocab_file} has {len(counts)} "
-                             f"counts, expected vocab size {args.vocab_size}")
-        top = np.argsort(-counts, kind="stable")[:args.draft_vocab_size]
-        model.set_draft_vocab(torch.from_numpy(top))
-        if accelerator.is_main_process:
-            print(f"Draft vocab: {hrn(args.draft_vocab_size)} tokens covering "
-                  f"{counts[top].sum() / counts.sum():.2%} of counted tokens")
     model.config.eos_token_id = tokenizer.eos_token_id
     model.config.pad_token_id = tokenizer.pad_token_id
     model.generation_config.eos_token_id = tokenizer.eos_token_id
@@ -331,10 +295,9 @@ def main(args: argparse.Namespace):
         project=args.wandb_project,
         max_grad_norm=args.max_grad_norm,
         dataloader_num_workers=1,
-        # With --mtp-nested-only, the extra MTP heads are unused on
-        # micro-batches that train only the full width, which DDP must be
-        # told about.
-        ddp_find_unused_parameters=args.mtp_nested_only,
+        # Every parameter gets a gradient each step; without this HF tells
+        # DDP to search for unused ones (slower).
+        ddp_find_unused_parameters=False,
         # wandb if a run name is given, else TensorBoard (or nothing)
         report_to="wandb" if args.wandb_run_name else\
             "none" if args.dont_log else "tensorboard",
@@ -349,10 +312,6 @@ def main(args: argparse.Namespace):
         last_decay_iter=args.last_decay_iter,
         muon_lr=args.muon_lr,
         muon_weight_decay=args.muon_weight_decay,
-        matryoshka_full_prob=args.matryoshka_full_prob,
-        matryoshka_full_per_step=args.matryoshka_full_per_step,
-        matryoshka_all_sizes=args.matryoshka_all_sizes,
-        matryoshka_small_prob=args.matryoshka_small_prob,
         muon_lr_range=tuple(args.muon_lr_range_test)
             if args.muon_lr_range_test else None,
         anneal_lr_mult=args.anneal_lr_mult,
@@ -383,8 +342,6 @@ if __name__ == "__main__":
     parser.add_argument("--vocab-size", type=int, default=49216)
     parser.add_argument("--block-size", type=int, default=2048)
     parser.add_argument("--n-layers", type=int, default=12)
-    # Hyper-connection residual streams (1 = plain residual add)
-    parser.add_argument("--n-res-streams", type=int, default=1)
     # Attention heads (MLA), RoPE dims per head, model width, FFN width
     parser.add_argument("--n-heads", type=int, default=12)
     parser.add_argument("--attn-head-size", type=int, default=64)
@@ -417,22 +374,6 @@ if __name__ == "__main__":
     parser.add_argument("--optimizer-epsilon", type=float, default=1e-8, help="AdamW epsilon")
     # Weight of the MoE load-balancing loss
     parser.add_argument("--router-loss-weight", type=float, default=0.01)
-    # Multi-token prediction
-    parser.add_argument("--n-future-tokens", type=int, default=1, help="Multi-token prediction heads (1 = standard next-token LM)")
-    parser.add_argument("--mtp-loss-weight", type=float, default=1.0, help="Weight of the mean loss of MTP heads 2..n")
-    parser.add_argument("--no-mtp-checkpoint", action="store_true", help="Don't checkpoint MTP heads (faster, but keeps every head's logits in memory)")
-    parser.add_argument("--draft-vocab-size", type=int, default=0, help="Extra MTP heads predict only the N most frequent tokens (0 = full vocab)")
-    parser.add_argument("--draft-vocab-file", type=str, default="data/token_counts_web_small_10B.npy", help="Token counts from scripts/token_frequencies.py")
-    parser.add_argument("--mtp-position-frac", type=float, default=1.0, help="Fraction of positions used for the extra MTP heads' loss")
-    # Matryoshka (nested widths sharing one set of weights)
-    parser.add_argument("--matryoshka-fracs", type=str, default="1", help="Comma-separated nested widths trained jointly, e.g. 1,0.5,0.25 (1 = no nesting)")
-    parser.add_argument("--matryoshka-full-prob", type=float, default=0.5, help="Probability a micro-batch trains the full model (else a smaller size, uniformly)")
-    parser.add_argument("--matryoshka-full-per-step", action="store_true", help="Make the first micro-batch of every optimizer step full size (recommended: prevents divergence)")
-    parser.add_argument("--matryoshka-all-sizes", action="store_true", help="Train every Matryoshka size on every micro-batch (loss = sum over sizes) instead of sampling one")
-    parser.add_argument("--matryoshka-small-prob", type=float, default=1.0, help="With --matryoshka-all-sizes: probability that each smaller size joins a micro-batch (the full size always trains)")
-    parser.add_argument("--mtp-nested-only", action="store_true", help="Train the extra MTP heads only at the smaller Matryoshka sizes (the full model trains next-token prediction alone)")
-    parser.add_argument("--matryoshka-kd-weight", type=float, default=0.0, help="Weight of the KL term distilling each smaller size (all its MTP heads) toward the full model; 0 = off")
-    parser.add_argument("--matryoshka-kd-position-frac", type=float, default=0.25, help="Fraction of positions used for the distillation KL")
     # Scale: memory savings for larger models
     parser.add_argument("--fsdp", action="store_true", help="ZeRO-2 via FSDP2: shard gradients and optimizer state across GPUs (pure bf16 weights)")
     parser.add_argument("--activation-checkpointing", action="store_true", help="Recompute every transformer block in backward to save activation memory")

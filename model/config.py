@@ -34,27 +34,22 @@ class ModelConfig(PreTrainedConfig):
         kv_latent_size: width of the MLA latent `c` that keys and values are
             up-projected from, and that the KV cache stores
             [--kv-latent-size].
-        num_hidden_layers: number of transformer blocks [--n-layers]. With
-            multi-token prediction (n > 1 heads), the trunk has L - 1 blocks
-            and the n heads are one block each, so head 0 plays the role of
-            the last layer.
+        num_hidden_layers: number of transformer blocks [--n-layers].
         num_attention_heads: attention heads per block [--n-heads].
-        num_residual_streams: number of mHC residual streams
-            [--n-res-streams]; 1 is a plain residual connection.
         non_linearity: FFN activation, "GELU", "SwiGLU" or "SqReLU" (squared
             ReLU) [--non-linearity].
         dropout: dropout probability for embeddings, attention weights and
             FFN outputs [--dropout].
-        n_future_tokens, mtp_loss_weight, mtp_checkpoint, block_checkpoint,
-        draft_vocab_size, mtp_position_frac, matryoshka_fracs,
-        mtp_nested_only, kd_weight, kd_position_frac, rope_fp32_positions, rope_theta,
-        qk_norm, ff_hidden_exact: see the comments in `__init__`. CLI flags:
-            --n-future-tokens, --mtp-loss-weight, --no-mtp-checkpoint
-            (inverted), --activation-checkpointing, --draft-vocab-size,
-            --mtp-position-frac, --matryoshka-fracs (comma-separated),
-            --mtp-nested-only, --matryoshka-kd-weight,
-            --matryoshka-kd-position-frac, --legacy-rope-positions, --rope-theta
-            (inverted), --no-qk-norm (inverted); `ff_hidden_exact` has no flag.
+        block_checkpoint, rope_fp32_positions, rope_theta, qk_norm,
+        ff_hidden_exact: see the comments in `__init__`. CLI flags:
+            --activation-checkpointing, --legacy-rope-positions (inverted),
+            --rope-theta, --no-qk-norm (inverted); `ff_hidden_exact` has no
+            flag.
+
+    Configs saved by older code may also hold `n_future_tokens`,
+    `num_residual_streams`, `matryoshka_fracs` and other keys of features
+    that are now on the `dev` branch; HF keeps them as plain attributes, and
+    `Model` refuses any value other than the plain-model default.
     """
     model_type = "modern_transformer"
 
@@ -72,19 +67,9 @@ class ModelConfig(PreTrainedConfig):
             kv_latent_size: int = 96,
             num_hidden_layers: int = 6,
             num_attention_heads: int = 4,
-            num_residual_streams: int = 4,
             non_linearity: str = "GELU",
             dropout: float = 0.2,
-            n_future_tokens: int = 1,
-            mtp_loss_weight: float = 1.0,
-            mtp_checkpoint: bool = True,
             block_checkpoint: bool = False,
-            draft_vocab_size: int = 0,
-            mtp_position_frac: float = 1.0,
-            matryoshka_fracs: list[float] | None = None,
-            mtp_nested_only: bool = False,
-            kd_weight: float = 0.0,
-            kd_position_frac: float = 0.25,
             rope_fp32_positions: bool = False,
             rope_theta: float = 10000.0,
             qk_norm: bool = False,
@@ -92,22 +77,6 @@ class ModelConfig(PreTrainedConfig):
             **kwargs
     ) -> None:
         super().__init__(**kwargs)
-        # Matryoshka (nested-width) sizes trained jointly; 1.0 = full model.
-        # A size f uses the first f of d_model, attention heads, KV latent
-        # and FFN width of every block (head / RoPE dims are not nested).
-        self.matryoshka_fracs: list[float] = sorted(
-            {1.0, *(matryoshka_fracs or [])}, reverse=True)
-        # Train the extra MTP heads only at the nested (smaller) widths: the
-        # full model learns next-token prediction alone, and a nested model
-        # with MTP heads serves as the draft model for speculative decoding.
-        self.mtp_nested_only = mtp_nested_only
-        # Distill every nested width toward the full model on the same batch:
-        # nested head i at position t is pulled (KL) toward the full model's
-        # next-token distribution at position t + i, i.e. what the full model
-        # would verify that draft against. Weight 0 disables it. The KL runs
-        # on a random `kd_position_frac` of the positions.
-        self.kd_weight = kd_weight
-        self.kd_position_frac = kd_position_frac
         # Compute RoPE positions and angles in fp32. The rotary library uses
         # the activations' dtype, which rounds positions above 256 in bf16.
         # Defaults to False so checkpoints saved before this option existed
@@ -127,20 +96,8 @@ class ModelConfig(PreTrainedConfig):
         # False so older checkpoints load unchanged; train.py turns it on.
         self.qk_norm = qk_norm
         # Use ff_hidden_size as the exact FFN width (no SwiGLU 2/3 + round);
-        # set by Matryoshka extraction.
+        # set by Matryoshka extraction (dev branch).
         self.ff_hidden_exact = ff_hidden_exact
-        # Cheaper extra MTP heads (heads 1..n-1; head 0 is never changed):
-        # predict over only the `draft_vocab_size` most frequent tokens
-        # (0 = full vocab), and compute their training loss on a random
-        # `mtp_position_frac` of the positions.
-        self.draft_vocab_size = draft_vocab_size
-        self.mtp_position_frac = mtp_position_frac
-        # Multi-token prediction: number of parallel heads (1 = standard LM),
-        # weight of the mean extra-head loss, and whether each head runs
-        # under activation checkpointing (keeps one head's logits in memory).
-        self.n_future_tokens = n_future_tokens
-        self.mtp_loss_weight = mtp_loss_weight
-        self.mtp_checkpoint = mtp_checkpoint
         # Recompute each trunk block in backward (activation checkpointing)
         self.block_checkpoint = block_checkpoint
         self.vocab_size = vocab_size
@@ -157,32 +114,3 @@ class ModelConfig(PreTrainedConfig):
         self.rope_size = rope_size
         self.kv_latent_size = kv_latent_size
         self.num_attention_heads = num_attention_heads
-        self.num_residual_streams = num_residual_streams
-
-    def matryoshka_dims(self, frac: float) -> dict[str, int]:
-        """Nested sizes at width `frac`; raises if any is not a whole number.
-
-        Returns a dict with the Matryoshka sub-model's `embedding_size`,
-        `num_attention_heads`, `kv_latent_size` and `ffn_hidden` (the actual
-        FFN width after the SwiGLU rule), each `round(full * frac)`. A size
-        whose product is fractional (e.g. 0.3 of 12 heads) is rejected
-        rather than silently rounded, so every nested slice is exact.
-        """
-        from .feed_forward import ffn_hidden_size
-        full = {
-            "embedding_size": self.embedding_size,
-            "num_attention_heads": self.num_attention_heads,
-            "kv_latent_size": self.kv_latent_size,
-            "ffn_hidden": ffn_hidden_size(
-                self.ff_hidden_size, self.non_linearity, self.ff_hidden_exact),
-        }
-        dims = {}
-        for name, size in full.items():
-            nested = size * frac
-            if not 0 < frac <= 1 or abs(nested - round(nested)) > 1e-6\
-                    or round(nested) < 1:
-                raise ValueError(
-                    f"Matryoshka size {frac} gives {name}={nested:g} "
-                    f"(full {size}); it must be a positive whole number")
-            dims[name] = round(nested)
-        return dims

@@ -16,7 +16,7 @@ class MLPOutput(NamedTuple):
 def ffn_hidden_size(hidden_size: int, activation: str, exact: bool) -> int:
     """Actual FFN width. SwiGLU uses 2/3 of the nominal width (same params
     as a 2-matrix FFN), rounded up to a multiple of 256, unless `exact`
-    (used by Matryoshka-extracted models, whose width is already sliced)."""
+    (used by Matryoshka-extracted models on the dev branch)."""
     if activation != "SwiGLU" or exact:
         return hidden_size
     hidden_size = 2 * hidden_size // 3
@@ -24,18 +24,13 @@ def ffn_hidden_size(hidden_size: int, activation: str, exact: bool) -> int:
 
 
 class FeedForward(nn.Module):
-    """Dense FFN. `frac` < 1 runs the Matryoshka sub-FFN: input is the first
-    d' = x.shape[-1] dims and only the first `frac` of the hidden units are
-    used (prefix slices of the full weights).
-
-    Two variants, chosen once in `__init__` by binding `self.forward`:
+    """Dense FFN. Two variants, chosen once in `__init__` by binding `self.forward`:
     - GELU / SqReLU: down(act(up(x))), the classic 2-matrix FFN. SqReLU is
       relu(x)^2 (Primer).
     - SwiGLU: down(silu(gate(x)) * up(x)), a gated FFN: one projection,
       passed through SiLU, multiplies the other elementwise. It has a third
       matrix, hence the narrower hidden width from `ffn_hidden_size`.
-    Called as `ffn(x, frac)` with x [B, T, d], returns `MLPOutput` with no
-    loss.
+    Called as `ffn(x)` with x [B, T, d], returns `MLPOutput` with no loss.
     """
     def __init__(self, n_embed: int, hidden_size: int, activation: str, dropout: float,
                  exact_hidden: bool = False) -> None:
@@ -55,23 +50,21 @@ class FeedForward(nn.Module):
         self.down_proj = nn.Linear(hidden_size, n_embed, bias=False)
         self.dropout = nn.Dropout(dropout)
 
-    def _forward_SwiGLU(self, x: torch.Tensor, frac: float) -> torch.Tensor:
-        d, h = x.shape[-1], round(self.hidden_size * frac)
-        x = F.silu(F.linear(x, self.gate_proj.weight[:h, :d]))\
-            * F.linear(x, self.up_proj.weight[:h, :d])
-        x = F.linear(x, self.down_proj.weight[:d, :h])
+    def _forward_SwiGLU(self, x: torch.Tensor) -> torch.Tensor:
+        x = F.silu(F.linear(x, self.gate_proj.weight))\
+            * F.linear(x, self.up_proj.weight)
+        x = F.linear(x, self.down_proj.weight)
         return self.dropout(x)
 
-    def _forward_standard(self, x: torch.Tensor, frac: float) -> torch.Tensor:
-        d, h = x.shape[-1], round(self.hidden_size * frac)
-        x = self.act(F.linear(x, self.up_proj.weight[:h, :d]))
-        x = F.linear(x, self.down_proj.weight[:d, :h])
+    def _forward_standard(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.act(F.linear(x, self.up_proj.weight))
+        x = F.linear(x, self.down_proj.weight)
         return self.dropout(x)
 
     # Overrides nn.Module.__call__ (so no forward hooks run) to wrap the
     # bound forward variant in MLPOutput.
-    def __call__(self, x: torch.Tensor, frac: float = 1.0) -> MLPOutput:
-        return MLPOutput(value=self.forward(x, frac))
+    def __call__(self, x: torch.Tensor) -> MLPOutput:
+        return MLPOutput(value=self.forward(x))
 
 
 class MoE(nn.Module):
@@ -178,8 +171,8 @@ class MoE(nn.Module):
 
         Same result as `torch.bincount(..., minlength=E)`, but bincount on
         CUDA reads the maximum index back to the CPU to size its output,
-        which breaks CUDA-graph capture (utils/fast_decode.py) and forces a
-        sync every forward pass. A fixed-size scatter-add needs neither.
+        which breaks CUDA-graph capture and forces a sync every forward
+        pass. A fixed-size scatter-add needs neither.
         """
         counts = torch.zeros(
             self.num_experts, dtype=torch.long, device=expert_indices.device)
@@ -223,25 +216,19 @@ class MoE(nn.Module):
             start = end
         return out
 
-    def forward(self, x: torch.Tensor, frac: float = 1.0) -> MLPOutput:
+    def forward(self, x: torch.Tensor) -> MLPOutput:
         """Route each token of x [B, T, C] to its top-k experts; returns
         `MLPOutput(value [B, T, C], loss=aux_loss)`. The aux loss is
         unscaled; `Model.forward` multiplies it by `router_loss_coef`.
-        Also sets the `last_*` stats (see the class docstring).
-
-        `frac` < 1 runs the Matryoshka sub-MoE: input is the first
-        C = x.shape[-1] dims, every expert uses only its first `frac` of
-        hidden units, and the router sees only the first C dims. All experts
-        are kept (expert count is not nested)."""
+        Also sets the `last_*` stats (see the class docstring)."""
         B, T, C = x.shape
-        if C > self.n_embed:
-            raise ValueError(f"Expected input dim <= {self.n_embed}, got {C}")
+        if C != self.n_embed:
+            raise ValueError(f"Expected input dim {self.n_embed}, got {C}")
         N = B * T
         H = self.hidden_size
-        h = round(H * frac)
 
         x_flat = x.reshape(N, C)
-        router_logits = F.linear(x_flat, self.router.weight[:, :C])
+        router_logits = F.linear(x_flat, self.router.weight)
         router_probs = F.softmax(router_logits.float(), dim=-1)  # [N, E]
 
         topk_probs, topk_indices = torch.topk(
@@ -285,28 +272,18 @@ class MoE(nn.Module):
 
         if self.activation == "SwiGLU":
             assert self.gate_up_weight is not None
-            if h == H and C == self.n_embed:
-                gate_up = self._grouped_mm(
-                    x_sorted, self.gate_up_weight.transpose(-1, -2), offsets)
-                gate, up = gate_up[:, :H], gate_up[:, H:]
-            else:
-                # gate_up rows are [gate (H) | up (H)]: nest each half
-                gate = self._grouped_mm(
-                    x_sorted,
-                    self.gate_up_weight[:, :h, :C].transpose(-1, -2), offsets)
-                up = self._grouped_mm(
-                    x_sorted,
-                    self.gate_up_weight[:, H:H + h, :C].transpose(-1, -2),
-                    offsets)
+            gate_up = self._grouped_mm(
+                x_sorted, self.gate_up_weight.transpose(-1, -2), offsets)
+            gate, up = gate_up[:, :H], gate_up[:, H:]
             hidden = F.silu(gate) * up
         else:  # GELU / SqReLU
             assert self.up_weight is not None
             hidden = self._grouped_mm(
-                x_sorted, self.up_weight[:, :h, :C].transpose(-1, -2), offsets)
+                x_sorted, self.up_weight.transpose(-1, -2), offsets)
             hidden = F.gelu(hidden, approximate="tanh")\
                 if self.activation == "GELU" else F.relu(hidden).square()
         expert_output = self._grouped_mm(
-            hidden, self.down_weight[:, :C, :h].transpose(-1, -2), offsets)
+            hidden, self.down_weight.transpose(-1, -2), offsets)
 
         # Weight each (token, expert) output by its renormalized router prob;
         # the LM loss reaches the router only through these weights.

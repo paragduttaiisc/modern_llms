@@ -5,7 +5,7 @@
 **Train a modern billion-parameter LLM from scratch, the way current frontier models are built.**
 
 [nanoGPT](https://github.com/karpathy/nanoGPT), rebuilt on HuggingFace `PreTrainedModel` / `Trainer` / Accelerate and extended with
-Multi-head Latent Attention, Mixture of Experts, the Muon optimizer, multi-token prediction and more.
+Multi-head Latent Attention, Mixture of Experts and the Muon optimizer, then taken through SFT, RL, a vision-language model and edge deployment.
 
 [![License: CC0-1.0](https://img.shields.io/badge/License-CC0--1.0-lightgrey.svg)](LICENSE)
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-3776ab.svg?logo=python&logoColor=white)](https://www.python.org/downloads/)
@@ -46,9 +46,8 @@ Multi-head Latent Attention, Mixture of Experts, the Muon optimizer, multi-token
 | 🧠 | **Multi-head Latent Attention (MLA)** | K and V share a low-rank latent; the KV cache stores only the latent and one RoPE key per layer, as in DeepSeek-V2/V3 |
 | 🔀 | **Mixture of Experts** | Softmax router with top-k experts, load-balancing loss, and all experts of a layer run as one grouped matmul |
 | ⚡ | **Muon + AdamW** | Muon for hidden matrices (head-wise for Q/K/V) and expert weights; AdamW for embeddings, norms and routers |
-| 🎯 | **Multi-token prediction** | Extra heads predict tokens t+2 … t+n during training, then act as a free draft model for self-speculative decoding |
-| 🪆 | **Matryoshka nesting** | Train one model that contains smaller models (prefix slices of every weight), and extract them as standalone checkpoints |
 | 🌀 | **RoPE + SwiGLU + RMSNorm** | Rotary embeddings on a dedicated slice of each head, gated SwiGLU (or GELU / squared ReLU) feed-forward, pre-norm blocks |
+| 💬 | **Post-training** | Packed SFT (chat, tool calling, code execution, hybrid `<think>` reasoning), GRPO with verifiable rewards, and a vision-language model |
 | 🧩 | **Scales to billions** | DDP, or ZeRO-2 via FSDP2 with pure-bf16 weights and fp32 optimizer state, plus optional activation checkpointing |
 | 📦 | **vLLM, MLX + NVFP4** | A vLLM plugin with the compressed MLA cache, 4-bit NVFP4 checkpoints and an optional FP8 KV cache: the 2.7B MoE runs on an 8 GB laptop GPU with a 280k-token KV cache; an MLX port runs it on Apple GPUs (6-bit: near lossless at 1.65× bf16 speed) |
 | 🔧 | **LoRA** | Low-rank adapters on attention and on every MoE expert, merged into an ordinary checkpoint afterwards; with 5–20% of a task's data the model learns text-to-SQL, medical QA and robot spatial reasoning (EmbSpatial 34 → 67%) |
@@ -64,19 +63,7 @@ flowchart TB
     emb --> trunk["Transformer blocks × L"]
     trunk --> norm["RMSNorm"]
     norm --> lm["LM head → token t+1"]
-
-    trunk -. "n_future_tokens = n<br/>(replaces the last block)" .-> mtp
-
-    subgraph mtp ["MTP heads"]
-        direction LR
-        h1["Head 1<br/>block + norm<br/>→ token t+1"]
-        h2["Head 2<br/>block + norm<br/>→ token t+2"]
-        hn["Head n<br/>block + norm<br/>→ token t+n"]
-        h1 ~~~ h2 ~~~ hn
-    end
 ```
-
-All MTP heads share the tied LM head. Evaluation, HellaSwag and `generate` use head 1 only, so numbers stay comparable with single-head models.
 
 ### Transformer block
 
@@ -94,8 +81,6 @@ flowchart TB
     add1 --> add2
     add2 --> y(["to the next block"])
 ```
-
-With `--n-res-streams > 1`, each `⊕` is replaced by hyper-connections (mHC), which mix several residual streams with Sinkhorn–Knopp. This is implemented but off by default.
 
 <details>
 <summary><b>Multi-head latent attention, in detail</b></summary>
@@ -131,7 +116,7 @@ flowchart LR
 - `kv_down` projects each token to a small latent (`--kv-latent-size`) plus one RoPE key (`--rope-size`). Only these two are cached, not the full per-head K and V. K and V are rebuilt from the cache with `k_up` / `v_up` at every step.
 - RoPE is applied only to the `rope` slices. The single `k_rope` head is shared by all query heads.
 - **QK-norm:** each head's full query and key are RMS-normalized (with a learnable gain) right before attention. This bounds the attention logits. Without it, a GPT-3 Large-sized MoE trained with Muon diverged after ~1300 steps: logits grew to ~2000 and every head attended to a single token. The cache is unaffected, since K is normalized after it is rebuilt from the latent. `--no-qk-norm` turns it off.
-- With a cache and several new tokens (verifying speculative drafts), attention uses an explicit bottom-right-aligned causal mask.
+- With a cache and several new tokens, attention uses an explicit bottom-right-aligned causal mask.
 
 </details>
 
@@ -168,33 +153,9 @@ One [muonium](https://pypi.org/project/muonium/) `Muon` optimizer with a differe
 | `q_proj`, `k_up`, `v_up` | Muon, orthogonalized per attention head |
 | Other hidden 2-D weights (`kv_down`, `proj`, FFN) | Muon |
 | MoE expert weights (3-D) | Muon, per expert |
-| Embedding / LM head, routers, mHC, norms and other 1-D params | AdamW (weight decay only for ≥ 2-D) |
+| Embedding / LM head, routers, norms and other 1-D params | AdamW (weight decay only for ≥ 2-D) |
 
 Muon momentum and AdamW moments are kept in fp32. The AdamW parameters also keep an fp32 master copy: with bf16 weights alone, an AdamW step of ~1e-3 on a norm gain of 1.0 is smaller than half a bf16 step and is rounded away, so the gains never trained. All groups share one learning-rate schedule (linear warmup, then cosine decay to 0.1× at the last step) with separate base learning rates (`--muon-lr`, `--adamw-lr`).
-
-</details>
-
-<details>
-<summary><b>Multi-token prediction and self-speculative decoding</b></summary>
-<br/>
-
-- With `--n-future-tokens=n`, head *i* predicts token *t + i* (after [Gloeckle et al., 2024](https://arxiv.org/abs/2404.19737)). The loss is head 1's loss plus `--mtp-loss-weight` × the mean of the other heads.
-- Each head runs under activation checkpointing, so only one head's `[B, T, V]` logits exist at a time.
-- To make the extra heads cheaper, they can predict only the most frequent tokens (`--draft-vocab-size`) and compute their loss on a random fraction of positions (`--mtp-position-frac`). Head 1 always uses the full vocabulary and every position.
-- At inference, heads 2 … n draft the next tokens and a single forward pass verifies them. Output is identical to greedy decoding.
-
-</details>
-
-<details>
-<summary><b>Matryoshka (nested-width) training</b></summary>
-<br/>
-
-- With `--matryoshka-fracs=1,0.5,0.25`, each smaller size *f* uses the first *f* of every width: d_model, attention heads, MLA latent and FFN width, in every block including the MTP heads. RMSNorm normalizes over the prefix dims. Head and RoPE sizes are not nested.
-- By default each micro-batch trains one size (the full model with probability `--matryoshka-full-prob`). `--matryoshka-full-per-step` makes every optimizer step include a full-size micro-batch, which keeps training stable.
-- With `--matryoshka-all-sizes`, every micro-batch trains every size on the same tokens and the loss is their sum, so the full model sees exactly the data of a run without nesting. `--matryoshka-small-prob=p` keeps the full model on every micro-batch but adds each smaller size only with probability *p*.
-- **Nested draft model.** `--mtp-nested-only` trains the extra MTP heads only at the smaller sizes, so the full model learns next-token prediction alone and a nested model with MTP heads becomes a cheap draft model.
-- **Distillation.** `--matryoshka-kd-weight` adds a KL term that pulls each nested head *i* at position *t* toward the full model's next-token distribution at *t + i*. That is the prediction the full model checks the draft against, so the term directly targets draft acceptance.
-- `scripts/extract_matryoshka.py` slices out a standalone smaller checkpoint whose outputs equal the parent model's at that size.
 
 </details>
 
@@ -202,29 +163,32 @@ Muon momentum and AdamW moments are kept in fp32. The AdamW parameters also keep
 
 ```text
 train.py                    Training entry point (CLI → ModelConfig → Model → LLMTrainer)
-infer.py                    Generation, throughput benchmark, speculative decoding
+infer.py                    Generation, throughput benchmark, chat
 model/
 ├── config.py               ModelConfig (HF PretrainedConfig)
-├── model.py                Model (PreTrainedModel + GenerationMixin), MTP heads, Matryoshka extraction
+├── model.py                Model (PreTrainedModel + GenerationMixin), packed windows, padded batches
 ├── layer.py                Block: pre-norm MLA + FFN/MoE with residual connections
 ├── attention.py            Multi-head latent attention with a latent KV cache
-├── feed_forward.py         Dense FFN (SwiGLU / GELU / squared ReLU) and MoE
-└── hyper_connections.py    mHC router (Sinkhorn–Knopp stream mixing)
+└── feed_forward.py         Dense FFN (SwiGLU / GELU / squared ReLU) and MoE
 utils/
 ├── train_utils.py          LLMTrainer: optimizer groups, LR schedule, eval, logging
 ├── data_utils.py           Sharded token dataset, packed SFT dataset, HellaSwag dataset
 ├── chat.py                 Chat format (render with loss mask, parse tool calls) and its Jinja template
-├── spec_decode.py          Greedy and MTP speculative decoding (self or nested draft)
-├── fast_decode.py          The same decoders with a static cache and CUDA graphs
+├── lora.py                 LoRA adapters as weight parametrizations (attention and MoE experts)
 └── misc_utils.py           Helpers
+vlm/                        Vision-language model: vision tower, projector, data, trainer
+train_vlm.py                VLM training entry point
 scripts/
-├── token_frequencies.py    Token counts for the MTP draft vocabulary
+├── token_frequencies.py    Token counts of a data manifest
 ├── build_hq_mix.py         High-quality annealing mix (download, decontaminate, tokenize, mix)
 ├── build_long_mix.py       Long-document mix for context extension
 ├── build_sft_mix.py        SFT mix: convert, decontaminate, render and pack chat data
 ├── eval_harness.py         lm-evaluation-harness benchmarks (base and chat format)
 ├── long_context_eval.py    Loss by position and passkey retrieval
-└── extract_matryoshka.py   Save a smaller nested model as its own checkpoint
+├── vlm/                    VLM data building and benchmarks (ours and external models)
+├── rl/                     GRPO trainer, vLLM rollout servers, pass@k
+├── lora/                   LoRA task prep, training, evaluation
+└── rag/                    Retrieval experiments (CrossCodeEval)
 vllm_plugin/
 ├── modern_vllm/            vLLM model (MLA with latent cache), NVFP4 / INT4 quantization math
 ├── convert.py              Training checkpoint → vLLM model folder
@@ -348,42 +312,6 @@ SFT turns the base model into a chat model that can call tools and reason before
 - **Using the model:** `python infer.py --chat --prompt "…" [--think] [--tools tools.json] [--interactive]`.
 - **Evals:** `scripts/eval_harness.py --apply-chat-template [--think]` runs IFEval, GSM8K, HumanEval, MBPP and MMLU in the chat format.
 
-### Multi-token prediction
-
-```bash
-# 1. Count token frequencies (once per dataset) for the draft vocabulary
-python scripts/token_frequencies.py --shard-list-file=data/web_small_10B.json \
-    --out=data/token_counts_web_small_10B.npy
-
-# 2. Train 4 heads; heads 2-4 predict the top 16k tokens on half the positions
-accelerate launch --num_processes=8 --mixed_precision=bf16 train.py --n-experts=1 \
-    --n-future-tokens=4 --draft-vocab-size=16384 --mtp-position-frac=0.5 \
-    --wandb-run-name="<RunName>"
-```
-
-On a 1B-token sample of `web_small_10B`, the top 8,192 tokens cover 95.6% of all tokens and the top 16,384 cover 99.25%. Alongside the total `loss`, training logs `lm_loss` (next token), `mtp_loss` (mean of heads 2 … n) and `mtp_loss_<k>` for each head.
-
-### Matryoshka nested models
-
-```bash
-# Train the full model and a quarter-width model on every micro-batch
-accelerate launch --num_processes=8 --mixed_precision=bf16 train.py --n-experts=1 \
-    --matryoshka-fracs=1,0.25 --matryoshka-all-sizes --wandb-run-name="<RunName>"
-
-# Nested draft model: the full model always trains (next-token only); the quarter-width
-# model joins half the micro-batches, with 4 MTP heads distilled toward the full model
-accelerate launch --num_processes=8 --mixed_precision=bf16 train.py --n-experts=1 \
-    --matryoshka-fracs=1,0.25 --matryoshka-all-sizes --matryoshka-small-prob=0.5 \
-    --n-future-tokens=4 --mtp-nested-only --matryoshka-kd-weight=1.0 \
-    --draft-vocab-size=16384 --mtp-position-frac=0.5 --wandb-run-name="<RunName>"
-
-# Save the quarter-width model as its own checkpoint
-python scripts/extract_matryoshka.py --save-dir=outputs/checkpoint-xxx --frac=0.25 \
-    --out=outputs/checkpoint-xxx-f0.25
-```
-
-Every size must give whole-number dimensions (768·f, 12·f heads, 128·f latent, FFN width·f). Per-size metrics get an `_f<size>` suffix, e.g. `lm_loss_f0.25`, `eval_f0.25_loss` and `kd_loss_f0.25`.
-
 ### Command-line arguments
 
 <details>
@@ -405,7 +333,6 @@ Every size must give whole-number dimensions (768·f, 12·f heads, 128·f latent
 | `--block-size` | 2048 | Context length |
 | `--vocab-size` | 49216 | Must match the tokenizer |
 | `--dropout` | 0.1 | Dropout rate |
-| `--n-res-streams` | 1 | Residual streams for mHC (1 = plain residual) |
 
 </details>
 
@@ -417,36 +344,6 @@ Every size must give whole-number dimensions (768·f, 12·f heads, 128·f latent
 | `--n-experts` | 8 | Experts per layer (**1 = dense FFN**) |
 | `--n-active-experts` | 2 | Experts per token (top-k) |
 | `--router-loss-weight` | 0.01 | Weight of the load-balancing loss |
-
-</details>
-
-<details>
-<summary><b>Multi-token prediction</b></summary>
-
-| Argument | Default | Description |
-|---|---|---|
-| `--n-future-tokens` | 1 | Prediction heads (1 = standard next-token model) |
-| `--mtp-loss-weight` | 1.0 | Weight of the mean loss of heads 2 … n |
-| `--no-mtp-checkpoint` | off | Don't checkpoint the heads (faster, more memory) |
-| `--draft-vocab-size` | 0 | Heads 2 … n predict only the N most frequent tokens (0 = full vocab) |
-| `--draft-vocab-file` | `data/token_counts_web_small_10B.npy` | Token counts from `scripts/token_frequencies.py` |
-| `--mtp-position-frac` | 1.0 | Fraction of positions used for the loss of heads 2 … n |
-
-</details>
-
-<details>
-<summary><b>Matryoshka</b></summary>
-
-| Argument | Default | Description |
-|---|---|---|
-| `--matryoshka-fracs` | `1` | Comma-separated nested widths, e.g. `1,0.5,0.25` (1 = no nesting) |
-| `--matryoshka-all-sizes` | off | Train every size on every micro-batch (loss = sum over sizes) |
-| `--matryoshka-small-prob` | 1.0 | With `--matryoshka-all-sizes`: probability each smaller size joins a micro-batch (the full size always trains) |
-| `--mtp-nested-only` | off | Train the extra MTP heads only at the smaller sizes (needs `--n-future-tokens > 1`) |
-| `--matryoshka-kd-weight` | 0.0 | Weight of the KL distilling every head of the smaller sizes toward the full model (0 = off) |
-| `--matryoshka-kd-position-frac` | 0.25 | Fraction of positions used for that KL |
-| `--matryoshka-full-prob` | 0.5 | When sampling: probability a micro-batch trains the full model |
-| `--matryoshka-full-per-step` | off | When sampling: every optimizer step includes a full-size micro-batch (recommended; prevents divergence) |
 
 </details>
 
@@ -488,18 +385,12 @@ Every size must give whole-number dimensions (768·f, 12·f heads, 128·f latent
 python infer.py --save-dir=outputs/checkpoint-xxx --prompt "Hello" --use-cache \
     --max-new-tokens=256 --temperature=0.9 --num-return-sequences=3
 
-# MTP checkpoints: greedy vs. self-speculative decoding
-# (reports tokens per forward pass, draft acceptance and speedup)
-python infer.py --save-dir=outputs/checkpoint-xxx --prompt "Hello" --speculative --max-new-tokens=256
-
 # SFT checkpoints: chat (--think for reasoning mode, --tools=tools.json to offer tools,
 # --interactive for a multi-turn session where you type in tool results)
 python infer.py --save-dir=models/<SFTRun>/checkpoint-xxx --chat --prompt "What is 17 * 23?" --think
 ```
 
-Add `--cuda-graphs` to `--speculative` to decode with a static KV cache and CUDA graphs (`utils/fast_decode.py`). At batch size 1 most of the time otherwise goes to launching kernels from Python. Add `--compile` as well to fuse each step's kernels with `torch.compile` before capture (about 3× fewer kernels per step; the first run compiles). On an A100 with a 124M MTP4 checkpoint (5 prompts × 128 tokens), greedy decoding went from 64 tok/s (eager) to 390 (graphs) and 651 (graphs + fusion), and self-speculative decoding reached 1048 tok/s, with the same output as eager decoding (exact in fp32). It supports dense models; MoE layers can't be captured on GPUs where `grouped_mm` syncs with the CPU, such as A100 and RTX 30xx.
-
-Add `--matryoshka-frac=0.25` to run a smaller nested size of a Matryoshka checkpoint (this also works with `--speculative`). For a checkpoint trained with `--mtp-nested-only`, `--speculative --draft-frac=0.25` drafts with the quarter-width model's MTP heads and verifies with the full model, so the output still equals the full model's greedy decoding.
+For fast serving, use the vLLM plugin below.
 
 ## 📦 Serving and edge deployment
 
@@ -726,7 +617,7 @@ The general vision benchmarks put the low-data results in context. Below is our 
 
 At every eval interval, the trainer reports:
 
-- **Validation loss and perplexity**, for the full model and each Matryoshka size.
+- **Validation loss and perplexity** (one per data group for SFT).
 - **HellaSwag accuracy**: the correct ending must have the lowest per-token loss of the 4 candidates.
 
 **Benchmarks after training:** `scripts/eval_harness.py` runs [lm-evaluation-harness](https://github.com/EleutherAI/lm-evaluation-harness) on a checkpoint (`pip install lm-eval`). The default tasks are 5-shot MMLU in two formats: the standard multiple-choice one, where the model picks a letter, and the cloze one, which scores the text of each answer. Small models usually score near chance on the first and show real differences on the second. It needs only forward passes, so the 2.7B MoE fits on an 8 GB GPU (about 45 min there). `--wandb-run-name` / `--wandb-step` also log the accuracies to a run's WandB charts.
@@ -742,7 +633,7 @@ HF_ALLOW_CODE_EVAL=1 python scripts/eval_harness.py --save-dir=... --apply-chat-
 
 `--log-results a.json b.json …` logs saved results (of this script or `scripts/long_context_eval.py`) to a WandB run in one row, for evals that ran in parallel.
 
-Training logs the total loss and its parts (`lm_loss`, `mtp_loss`, `router_loss`), perplexity, tokens/sec, learning rate per optimizer, and per-expert load and importance.
+Training logs the total loss and its parts (`lm_loss`, `router_loss`), perplexity, tokens/sec, learning rate per optimizer, and per-expert load and importance.
 
 ## 🧭 Roadmap
 
@@ -764,12 +655,8 @@ Training logs the total loss and its parts (`lm_loss`, `mtp_loss`, `router_loss`
 - [x] HellaSwag evaluation
 - [x] Multi-head latent attention (MLA) with DeepSeek-style decoupled RoPE
 - [x] Mixture of Experts with top-k routing and load-balancing loss (`--n-experts=1` for dense)
-- [x] Hyper-connections (mHC) with Sinkhorn–Knopp stream mixing
-- [x] Multi-token prediction with self-speculative decoding
-- [x] Matryoshka nested-width training with extraction of smaller models
 - [x] ZeRO-2 (FSDP2) with pure-bf16 weights, fp32 optimizer state and activation checkpointing
 - [x] QK-norm in MLA (stabilizes attention logits at scale)
-- [x] CUDA-graph decoding with a static latent cache, fused with `torch.compile`
 - [x] Continued pretraining (annealing) on a high-quality mix
 - [x] Long-context extension to 8k (RoPE base frequency + long-document mix)
 - [x] Packed sequences with per-conversation attention masks (FlexAttention) and RoPE positions
@@ -788,18 +675,21 @@ Training logs the total loss and its parts (`lm_loss`, `mtp_loss`, `router_loss`
 <summary><b>🚧 Planned</b></summary>
 <br/>
 
-- [ ] **Sparse attention via token clustering**: attend to cluster centroids of groups of tokens, reducing attention from O(T²) to O(T·C).
-- [ ] **Hybrid SSM / linear-attention layers**: replace most attention layers with Gated DeltaNet or Mamba-2 layers and keep about 1 MLA layer in 4, as in Qwen3-Next, Kimi Linear and Nemotron-H.
-  - Each linear layer keeps a fixed-size state instead of a per-token KV cache, so decoding costs the same per token at any context length; past ~1k tokens the state is smaller than MLA's cache.
-  - Needs long-context training (16k+) to show the benefit.
-  - Speculative decoding must save and restore recurrent states instead of cropping the cache.
-- [ ] **Looped (recurrent-depth) transformers**: reuse a block several times per token, with the number of loops chosen at inference:
-  - more loops for hard problems,
-  - early exit for easy tokens,
-  - few-loop drafts verified by full loops for self-speculative decoding.
-- [ ] **Engrams**: a learnable external key-value memory for retrieval beyond the context window.
-- [ ] **Preference optimization**: DPO.
 - [ ] **RAG**: retrieval from a vector database, starting with API documentation (APIBench) and code search over large repositories.
+
+</details>
+
+<details open>
+<summary><b>🧪 Tried, not in the final model (on the <code>dev</code> branch)</b></summary>
+<br/>
+
+These were implemented and trained at GPT-2-small scale (124M, 10B tokens). At that scale they cost more training time than they gained, so the final 2.7B MoE doesn't use them. They live on the [`dev`](../../tree/dev) branch, which keeps everything on `main` plus these features, so they can be revisited at a larger scale.
+
+- **Multi-token prediction** ([Gloeckle et al., 2024](https://arxiv.org/abs/2404.19737)): extra heads predict tokens t+2 … t+n and act as a free draft model for self-speculative decoding (1.6× the speed of greedy decoding, both with CUDA graphs). Training cost 1.66× a plain run (1.21× with a 16k draft vocabulary on half the positions).
+- **Matryoshka nesting**: one model that contains smaller models (prefix slices of every weight), extractable as standalone checkpoints, with a distilled nested draft model. Training was unstable at Muon LR 0.02 unless every optimizer step contained a full-size micro-batch. A narrower draft also barely saved time: at this size decoding latency follows depth (kernel count), not width.
+- **Hyper-connections (mHC)**: several residual streams mixed by a doubly stochastic (Sinkhorn–Knopp) matrix.
+- **Engram memories**: hashed 2- and 3-gram embedding tables (8 per order, each with its own large primes), looked up from the token ids and added to the residual stream. The first version (at the embeddings and after layer 6, mixed by a convolution and a projection, no gate) made the gradient norm climb from 0.2 to about 4 over the first 2,000 steps, while a plain run stayed near 0.4, and its loss was still 0.75 higher at step 2,000. It ended at eval loss 2.94 and HellaSwag 26.9% after 10B tokens. The `dev` branch keeps that version (`--engram-gate=none`) and adds a gated one as the default: after layers 1 and 6, a hidden-state RMSNorm gate and a zero-initialized causal convolution (as in DeepSeek's Engram), with tables about a quarter of FFN + table parameters. The gated version is not yet trained.
+- **CUDA-graph decoding**: a static latent cache with captured, `torch.compile`-fused decoding steps (390 → 651 tok/s greedy on an A100 for the 124M model). MoE layers can't be captured where `grouped_mm` syncs with the CPU (A100, RTX 30xx), and vLLM serves the final model instead.
 
 </details>
 
