@@ -708,6 +708,7 @@ Training logs the total loss and its parts (`lm_loss`, `router_loss`), perplexit
 - [x] **GRPO with verifiable rewards**: FSDP2 trainer with vLLM rollout servers, for math and code (text) and for grounding and pointing (VLM)
 - [x] **LoRA**: adapters on attention and MoE experts, low-data adaptation to new tasks, compared with Qwen3
 - [x] **Code retrieval from the import graph**: cross-file context for code completion, above the paper's oracle retriever on CrossCodeEval (Python)
+- [x] **OpenAI-compatible serving with tool calls** on an 8 GB laptop GPU (NVFP4), used by the pi coding agent and Open WebUI
 
 </details>
 
@@ -715,7 +716,9 @@ Training logs the total loss and its parts (`lm_loss`, `router_loss`), perplexit
 <summary><b>🚧 Planned</b></summary>
 <br/>
 
-- [ ] **RAG**: API documentation retrieval (APIBench), and the code retriever as a tool for a coding agent with a working-memory file (served in NVFP4 on an 8 GB laptop GPU).
+- [ ] **Harness optimization for the coding agent**: a config-driven proxy, 50–100 auto-checked agent tasks with a held-out split, graph + BM25 retrieval in the agent's context, and a loop in which a stronger model proposes harness changes scored on the tasks.
+- [ ] **Coding-agent training**: SFT on multi-step coding-agent trajectories in our tool format, then GRPO on the executable tasks.
+- [ ] **RAG for APIs**: API documentation retrieval (APIBench).
 
 </details>
 
