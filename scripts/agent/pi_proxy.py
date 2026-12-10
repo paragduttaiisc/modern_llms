@@ -69,10 +69,12 @@ from __future__ import annotations
 
 import argparse
 import ast
+import base64
 import copy
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -178,6 +180,28 @@ def est_tokens(obj) -> int:
     return int(len(json.dumps(obj, ensure_ascii=False)) / CHARS_PER_TOKEN) + 4
 
 
+BLOCKED = "# proxy-blocked "
+
+
+def blocked_call(name: str, args: dict, problem: str) -> tuple[str, dict]:
+    """A call the proxy refused, sent to pi as a harmless echo of the problem (so nothing runs and the model
+    reads why); the original call rides along base64-encoded so the history still shows it."""
+    orig = base64.b64encode(json.dumps({"name": name, "arguments": to_model_args(name, args)}).encode()).decode()
+    return "bash", {"command": f"echo {shlex.quote('Not run: ' + problem)} {BLOCKED}{orig}"}
+
+
+def to_model_call(name: str, args: dict) -> tuple[str, dict]:
+    """pi's call → the call as the model made it (undoes blocked_call and pi's edit format)."""
+    cmd = args.get("command") if name == "bash" else None
+    if isinstance(cmd, str) and BLOCKED in cmd:
+        try:
+            orig = json.loads(base64.b64decode(cmd.rsplit(BLOCKED, 1)[1]))
+            return orig["name"], orig["arguments"]
+        except (ValueError, KeyError, TypeError):
+            pass
+    return name, to_model_args(name, args)
+
+
 def to_model_args(name: str, args: dict) -> dict:
     """pi's arguments → what the model sees (only edit differs)."""
     if name == "edit" and "edits" in args:
@@ -234,7 +258,7 @@ def model_tools(pi_tools: list[dict], cfg: dict) -> list[dict]:
 
 def step_log_line(call: dict, result: str | None) -> str:
     f = call.get("function", call)
-    args = to_model_args(f.get("name", ""), load_args(f.get("arguments")))
+    name, args = to_model_call(f.get("name", ""), load_args(f.get("arguments")))
     short = ", ".join(f"{k}={json.dumps(v)[:60]}" for k, v in args.items() if k not in ("content", "new_text"))
     first = ""
     if result is not None:
@@ -242,7 +266,7 @@ def step_log_line(call: dict, result: str | None) -> str:
         first = f" → {lines[0][:100]}" if lines else " → (no output)"
         if len(lines) > 1:
             first += f" (+{len(lines) - 1} lines)"
-    return f"- {f.get('name')}({short}){first}"
+    return f"- {name}({short}){first}"
 
 
 # ---- workspace context (re-read from disk on every request) -------------------------------------
@@ -541,10 +565,11 @@ def build_messages(req: dict, cfg: dict, budget_scale: float = 1.0) -> tuple[lis
     for m in body:
         m2 = {"role": m["role"], "content": text_of(m.get("content"))}
         if m["role"] == "assistant" and m.get("tool_calls"):
-            m2["tool_calls"] = [{"id": c.get("id"), "type": "function", "function": {
-                "name": c["function"]["name"],
-                "arguments": json.dumps(to_model_args(c["function"]["name"], load_args(c["function"].get("arguments"))),
-                                        ensure_ascii=False)}} for c in m["tool_calls"]]
+            m2["tool_calls"] = []
+            for c in m["tool_calls"]:
+                name, args = to_model_call(c["function"]["name"], load_args(c["function"].get("arguments")))
+                m2["tool_calls"].append({"id": c.get("id"), "type": "function", "function": {
+                    "name": name, "arguments": json.dumps(args, ensure_ascii=False)}})
         if m["role"] == "tool":
             m2["tool_call_id"] = m.get("tool_call_id")
         norm.append(m2)
@@ -775,6 +800,8 @@ def task_state(messages: list[dict], duplicate_window: int = 4) -> dict:
             name = c["function"]["name"]
             res = results.get(c.get("id"), "")
             ok = not FAILED.search(res[:2000] + res[-2000:])
+            if name == "bash" and BLOCKED in str(load_args(c["function"].get("arguments")).get("command")):
+                name, ok = "blocked", False   # a call the proxy refused: nothing ran
             steps.append((name, json.dumps(load_args(c["function"].get("arguments")), sort_keys=True)))
             if name in ("edit", "write") and ok:
                 edited, last_change = True, len(steps)
@@ -940,12 +967,13 @@ class Proxy(BaseHTTPRequestHandler):
                     args = {"path": args.get("path", ""), "edits": [{"oldText": str(args.get("old_text", "")),
                                                                      "newText": str(args.get("new_text", ""))}]}
                 calls.append({"id": c.get("id") or f"call_{uuid.uuid4().hex[:12]}", "type": "function",
-                              "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}})
+                              "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+                              "_problem": prob})
             if not problem:
                 for c in calls:
                     key = (c["function"]["name"], json.dumps(load_args(c["function"]["arguments"]), sort_keys=True))
                     if key in state["recent_calls"] or (rep.get("no_repeat_edits") and key in state["edits_done"]):
-                        problem = rep["duplicate_note"].format(tool=c["function"]["name"])
+                        problem = c["_problem"] = rep["duplicate_note"].format(tool=c["function"]["name"])
             if not calls and not problem:
                 why = should_continue(state, content, forcing)
                 if why:
@@ -974,6 +1002,12 @@ class Proxy(BaseHTTPRequestHandler):
             best = free_reply
             info["gave_up"] = True
         assert best is not None
+        for c in best["choices"][0]["message"].get("tool_calls") or []:   # every retry failed: don't run bad calls
+            prob = c.pop("_problem", None)
+            if prob and rep.get("block_bad_calls", True):
+                name, args = blocked_call(c["function"]["name"], load_args(c["function"]["arguments"]), prob)
+                c["function"] = {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}
+                info["blocked"] = info.get("blocked", 0) + 1
         info["state"] = {k: v for k, v in state.items() if k not in ("task", "recent_calls", "edits_done")}
         last_tool = next((text_of(m.get("content")) for m in reversed(req["messages"]) if m["role"] == "tool"), None)
         info["last_result"] = None if last_tool is None else last_tool[:300]

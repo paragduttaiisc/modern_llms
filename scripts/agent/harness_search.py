@@ -86,20 +86,33 @@ def set_path(path: str, value) -> dict:
     return out
 
 
-def evaluate(override: dict, name: str, out_dir: str, split: str, workers: int, timeout: int) -> dict:
+def per_run(res: dict, repeats: int) -> dict:
+    """Divide pass counts, scores and calls by the number of repeats (the file keeps the raw totals)."""
+    if repeats > 1:
+        for g in res["summary"].values():
+            for k in ("pass", "n", "score"):
+                if k in g:
+                    g[k] = round(g[k] / repeats, 2)
+        res["proxy"]["calls"] = round(res["proxy"]["calls"] / repeats)
+    return res
+
+
+def evaluate(override: dict, name: str, out_dir: str, split: str, workers: int, timeout: int,
+             repeats: int = 1) -> dict:
     cand_path = os.path.join(out_dir, f"{name}.harness.json")
     res_path = os.path.join(out_dir, f"{name}.{split}.json")
     if os.path.exists(res_path):               # resume
         with open(res_path) as f:
-            return json.load(f)
+            return per_run(json.load(f), repeats)
     with open(cand_path, "w") as f:
         json.dump({**override, "name": name}, f, indent=1)
     subprocess.run([sys.executable, os.path.join(HERE, "agent_eval.py"), "--split", split, "--harness", cand_path,
                     "--workers", str(workers), "--timeout", str(timeout), "--name", name,
-                    "--work-dir", os.path.join("/tmp/agent_eval", os.path.basename(out_dir)), "--out", res_path],
+                    "--work-dir", os.path.join("/tmp/agent_eval", os.path.basename(out_dir)), "--out", res_path,
+                    "--repeats", str(repeats)],
                    check=True, stdout=subprocess.DEVNULL)
     with open(res_path) as f:
-        return json.load(f)
+        return per_run(json.load(f), repeats)
 
 
 def score(res: dict) -> tuple[float, int]:
@@ -245,7 +258,9 @@ def main() -> None:
     p.add_argument("--parallel", type=int, default=2)
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--timeout", type=int, default=300)
-    p.add_argument("--min-gain", type=float, default=1.5)
+    p.add_argument("--min-gain", type=float, default=1.5, help="per-run score gain a candidate needs")
+    p.add_argument("--repeats", type=int, default=1,
+                   help="runs per task per candidate; scores are per-run means (one run varies by ~3 points)")
     p.add_argument("--final-test", action="store_true")
     p.add_argument("--log", default=os.path.expanduser("~/.pi/proxy_log.jsonl"))
     a = p.parse_args()
@@ -269,7 +284,7 @@ def main() -> None:
             f.write(json.dumps(h) + "\n")
         print(f"{name:<12} {h['pass']}/{h['n']}  score {h['score']}  calls {h['calls']}  {note[:80]}", flush=True)
 
-    best_res = evaluate(best, "r00-start", a.out, "train", a.workers, a.timeout)
+    best_res = evaluate(best, "r00-start", a.out, "train", a.workers, a.timeout, a.repeats)
     record("r00-start", best, best_res)
     tried = {json.dumps(best, sort_keys=True)}
     for rnd in range(1, a.rounds + 1):
@@ -289,7 +304,7 @@ def main() -> None:
             tried.add(json.dumps(ov, sort_keys=True))
         names = [f"r{rnd:02d}-{i}" for i in range(len(props))]
         with ThreadPoolExecutor(a.parallel) as ex:
-            results = list(ex.map(lambda x: evaluate(x[1][1], x[0], a.out, "train", a.workers, a.timeout),
+            results = list(ex.map(lambda x: evaluate(x[1][1], x[0], a.out, "train", a.workers, a.timeout, a.repeats),
                                   zip(names, props)))
         round_best = None
         for name, (label, ov, why), res in zip(names, props, results):
@@ -305,7 +320,7 @@ def main() -> None:
 
     if a.final_test:
         for name, ov in (("final-default", {}), ("final-best", best)):
-            res = evaluate(ov, name, a.out, "test", a.workers, a.timeout)
+            res = evaluate(ov, name, a.out, "test", a.workers, a.timeout, a.repeats)
             s = res["summary"]["all"]
             print(f"held-out {name}: {s['pass']}/{s['n']}  score {s.get('score')}  calls {res['proxy']['calls']}",
                   flush=True)
