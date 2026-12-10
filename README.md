@@ -613,6 +613,30 @@ The general vision benchmarks put the low-data results in context. Below is our 
 - **Low-data fine-tuning closes the gap on a new skill:** on EmbSpatial, 5k examples and 17 minutes of LoRA bring the model from 33.8 to 67.3, level with Qwen3-VL-2B.
 - The internal held-out sets that score our own answer format (RoboVQA, ShareRobot planning, ERQA-val, robot tool calls) are left out of this table.
 
+## 🔎 Code retrieval (CrossCodeEval)
+
+[CrossCodeEval](https://github.com/amazon-science/cceval) completes one line of a repository file, where the line needs a definition from another file. The paper's protocol (`scripts/rag/cceval.py`): raw completion, 512 tokens of cross-file context ahead of 1,486 tokens of the file, greedy, first line scored by exact match and edit similarity.
+
+**Import-graph retriever (`scripts/rag/code_graph.py`, Python):**
+- **Parses the repo.** Every file's definitions and imports are parsed with `ast`. Each import in the file being written is resolved to the file that defines it: absolute and relative imports, `src/` layouts, re-exports through `__init__.py`, and star imports.
+- **Finds what the code near the cursor uses.** That includes imported names, module attributes, and variables bound to imported classes (`x = Cls(...)`, `x: Cls`, `self.x = ...`), whose attribute uses count for the class.
+- **Turns each used definition into a compact unit.** A class becomes a skeleton: fields, `__init__` assignments, method signatures, and base classes from the repo. A function becomes its source, or its signature if long.
+- **Orders units by how recently the code used them,** most recent first, so truncating to 512 tokens keeps the most relevant.
+- **`graph_bm25`** fills half the budget with graph units and the rest with BM25 chunks (the paper's 10-line windows, queried with the last 10 lines).
+
+The benchmark doesn't ship the repos: `scripts/rag/fetch_cceval_repos.py` clones them at the benchmark commits. 445 of 471 Python repos are still on GitHub, so the table scores every setting on those repos' 2,417 tasks (`scripts/rag/cceval_compare.py`). Cells are exact match / edit similarity:
+
+| Model | None | BM25 (paper) | BM25 (ours) | Graph | Graph + BM25 | Oracle BM25 |
+|---|---|---|---|---|---|---|
+| Ours, long-context base | 1.8 / 52.3 | 5.8 / 56.9 | 7.2 / 58.4 | 8.4 / 56.0 | **9.9** / 57.7 | 9.2 / 59.9 |
+| Ours, after GRPO | 2.0 / 51.6 | 5.6 / 55.7 | 7.0 / 57.1 | 8.2 / 55.7 | 8.9 / 57.2 | 8.4 / 59.0 |
+| Qwen3-0.6B | 1.2 / 45.7 | 3.4 / 48.7 | 4.3 / 49.3 | 5.3 / 48.6 | 5.9 / 49.6 | 5.5 / 51.0 |
+| Qwen3-1.7B | 1.6 / 45.7 | 4.3 / 47.1 | 5.4 / 48.3 | 7.8 / 49.6 | **9.3** / 50.5 | 6.3 / 49.4 |
+
+- **The import graph beats the paper's oracle on exact match.** The oracle retrieves with the answer line in its query; the graph doesn't see the answer. Graph + BM25 is best for every model: 1.7× the paper's BM25 for our model, 2.2× for Qwen3-1.7B.
+- **The graph gets more lines exactly right, BM25 gets closer on the rest** (edit similarity). A skeleton gives exact names (`generator.sequence_actual`). Raw chunks show how those names are used nearby.
+- **Our BM25 re-implementation beats the paper's own BM25 contexts (7.2 vs 5.8).** The cause isn't pinned down; the two differ in tokenization and in how chunks are packed. The snapshots do match the benchmark: all 2,417 target files start with the benchmark's prefix.
+
 ## 📊 Evaluation and logging
 
 At every eval interval, the trainer reports:
@@ -668,6 +692,7 @@ Training logs the total loss and its parts (`lm_loss`, `router_loss`), perplexit
 - [x] **MLX port** for Apple GPUs through mlx-lm: per-component INT/FP8/FP4 weights, FP8 cache, measured format sweep
 - [x] **GRPO with verifiable rewards**: FSDP2 trainer with vLLM rollout servers, for math and code (text) and for grounding and pointing (VLM)
 - [x] **LoRA**: adapters on attention and MoE experts, low-data adaptation to new tasks, compared with Qwen3
+- [x] **Code retrieval from the import graph**: cross-file context for code completion, above the paper's oracle retriever on CrossCodeEval (Python)
 
 </details>
 
@@ -675,7 +700,7 @@ Training logs the total loss and its parts (`lm_loss`, `router_loss`), perplexit
 <summary><b>🚧 Planned</b></summary>
 <br/>
 
-- [ ] **RAG**: retrieval from a vector database, starting with API documentation (APIBench) and code search over large repositories.
+- [ ] **RAG**: API documentation retrieval (APIBench), and the code retriever as a tool for a coding agent with a working-memory file (served in NVFP4 on an 8 GB laptop GPU).
 
 </details>
 

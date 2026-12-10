@@ -12,6 +12,8 @@ file of the same repository. Settings (the dataset's files):
   - oracle_<retriever>: plus chunks retrieved with the prefix and the
     reference line as the query (an upper bound for that retriever).
 Retrievers in the data: bm25, unixcoder_cosine_sim, openai_cosine_sim.
+Our own settings (ours_bm25, graph, graph_bm25; Python) come from
+`cceval_context.py` and are read from --extra-data.
 
 Protocol (the paper's): raw completion (no chat template), greedy, 50 new
 tokens, at most 2,048 prompt + generated tokens. The cross-file context
@@ -71,6 +73,8 @@ def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--model", required=True)
     p.add_argument("--data", default="data/cceval/data")
+    p.add_argument("--extra-data", default="data/cceval/ours",
+                   help="Settings missing from --data are read from here (cceval_context.py).")
     p.add_argument("--output", required=True)
     p.add_argument("--langs", default="python,java,typescript,csharp")
     p.add_argument("--settings", default="none,rg1_bm25,rg1_unixcoder_cosine_sim,"
@@ -97,7 +101,10 @@ def main() -> None:
             if key in results:
                 continue
             name = "line_completion" + ("" if setting == "none" else "_" + setting) + ".jsonl"
-            with open(os.path.join(a.data, lang, name)) as f:
+            fn = os.path.join(a.data, lang, name)
+            if not os.path.exists(fn):
+                fn = os.path.join(a.extra_data, lang, name)
+            with open(fn) as f:
                 rows = [json.loads(line) for line in f]
             if a.limit:
                 rows = rows[: a.limit]
