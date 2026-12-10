@@ -189,7 +189,7 @@ scripts/
 ├── rl/                     GRPO trainer, vLLM rollout servers, pass@k
 ├── lora/                   LoRA task prep, training, evaluation
 ├── rag/                    Retrieval experiments (CrossCodeEval)
-└── agent/                  pi coding-agent proxy for the 8k model, small agent benchmark
+└── agent/                  pi coding-agent proxy for the 8k model, agent tasks and harness search
 vllm_plugin/
 ├── modern_vllm/            vLLM model (MLA with latent cache), NVFP4 / INT4 quantization math
 ├── convert.py              Training checkpoint → vLLM model folder
@@ -423,6 +423,21 @@ On the RTX 5060 laptop (8 GB), the GRPO model in NVFP4 W4A16 with the FP8 cache,
 - **Repairs and forcing:** malformed calls are repaired, and `edit` snippets are matched against the file. A tool call is forced (by prefilling the tool tag) while the task clearly isn't done.
 
 `scripts/agent/pi_bench.py` runs small tasks checked by running code. With the proxy, the model reliably fixes a bug in a named file. It is not yet a dependable agent: 3 of 12 runs pass. It edits the wrong file, quotes non-existent text, and claims success. Its tool-calling data was mostly single API calls, not multi-step coding. A typical agent step sends ~5.8k prompt tokens and generates ~100, in 0.7 s median.
+
+**Harness optimization.** Everything the proxy does is set in `scripts/agent/harness.json`, and a workspace can override any of it with `<cwd>/.pi/harness.json`. That way several harness variants can be scored at the same time through one proxy.
+- **Tasks:** `agent_tasks.py` builds 64 auto-checked tasks from five small Python packages in `scripts/agent/task_repos/`:
+  - injected bugs (AST mutations that make the package's pytest suite fail);
+  - renames across files;
+  - small features checked by hidden tests.
+  
+  The original tests are restored before checking, so editing the tests doesn't help. Three packages (38 tasks) are for tuning; `bank` and `scheduler` (26 tasks) are held out.
+- **Runner:** `agent_eval.py` runs pi on them in parallel.
+- **Search:** `harness_search.py` searches over configs. One proposer changes one knob at a time; the other asks Claude (`claude -p`) for a new config, given the score history and transcripts of failed tasks.
+- **Optional context helpers:**
+  - *auto_tests:* the proxy runs the test suite before every model turn and shows the failure, together with the source of the package functions the failing test calls (found through the import graph).
+  - *retrieval:* BM25 and/or import-graph code from `scripts/rag/code_graph.py`.
+
+The starting point is near zero: 0–1 of 38 tasks. The model makes no-op edits, edits the wrong file, or copies the buggy line back unchanged. That happens even when the failing function is in its context, which it is for 43 of 44 bug tasks with auto_tests.
 
 The numbers below are for the instruction-tuned 2.72B-total / 0.85B-active MoE (24 layers, 16 heads of dimension 96, 8 experts with 2 active), the language model of the VLM's stage 2 checkpoint.
 

@@ -1,0 +1,1102 @@
+[
+ {
+  "id": "inventory-bug-00",
+  "repo": "inventory",
+  "split": "train",
+  "kind": "bug",
+  "detail": {
+   "kind": "comparison",
+   "file": "inventory/models.py",
+   "style": "test_id",
+   "failing": "tests/test_models.py::test_restock_and_remove"
+  },
+  "prompt": "`python3 -m pytest tests/test_models.py::test_restock_and_remove` fails with: Failed: DID NOT RAISE <class 'ValueError'>. Fix the bug in the package code (don't change the tests).",
+  "patch": [
+   {
+    "file": "inventory/models.py",
+    "old": "        if amount <= 0:",
+    "new": "        if amount < 0:"
+   }
+  ]
+ },
+ {
+  "id": "inventory-bug-01",
+  "repo": "inventory",
+  "split": "train",
+  "kind": "bug",
+  "detail": {
+   "kind": "operator",
+   "file": "inventory/pricing.py",
+   "style": "test_id",
+   "failing": "tests/test_pricing.py::test_discount"
+  },
+  "prompt": "`python3 -m pytest tests/test_pricing.py::test_discount` fails with: assert 266.6666666666667 == 150. Fix the bug in the package code (don't change the tests).",
+  "patch": [
+   {
+    "file": "inventory/pricing.py",
+    "old": "    return price * (1 - percent / 100)",
+    "new": "    return price / (1 - percent / 100)"
+   }
+  ]
+ },
+ {
+  "id": "inventory-bug-02",
+  "repo": "inventory",
+  "split": "train",
+  "kind": "bug",
+  "detail": {
+   "kind": "operator",
+   "file": "inventory/pricing.py",
+   "style": "vague",
+   "failing": "tests/test_pricing.py::test_bulk_price"
+  },
+  "prompt": "The test suite (`python3 -m pytest`) fails. Find the bug in the package code and fix it (don't change the tests).",
+  "patch": [
+   {
+    "file": "inventory/pricing.py",
+    "old": "        total = total * (1 - BULK_DISCOUNT)",
+    "new": "        total = total * (1 + BULK_DISCOUNT)"
+   }
+  ]
+ },
+ {
+  "id": "inventory-bug-03",
+  "repo": "inventory",
+  "split": "train",
+  "kind": "bug",
+  "detail": {
+   "kind": "operator",
+   "file": "inventory/pricing.py",
+   "style": "test_id",
+   "failing": "tests/test_pricing.py::test_bulk_price"
+  },
+  "prompt": "`python3 -m pytest tests/test_pricing.py::test_bulk_price` fails with: assert 22.22 == 18.0. Fix the bug in the package code (don't change the tests).",
+  "patch": [
+   {
+    "file": "inventory/pricing.py",
+    "old": "        total = total * (1 - BULK_DISCOUNT)",
+    "new": "        total = total / (1 - BULK_DISCOUNT)"
+   }
+  ]
+ },
+ {
+  "id": "inventory-bug-04",
+  "repo": "inventory",
+  "split": "train",
+  "kind": "bug",
+  "detail": {
+   "kind": "comparison",
+   "file": "inventory/models.py",
+   "style": "vague",
+   "failing": "tests/test_models.py::test_restock_and_remove"
+  },
+  "prompt": "The test suite (`python3 -m pytest`) fails. Find the bug in the package code and fix it (don't change the tests).",
+  "patch": [
+   {
+    "file": "inventory/models.py",
+    "old": "        if amount > item.quantity:",
+    "new": "        if amount >= item.quantity:"
+   }
+  ]
+ },
+ {
+  "id": "inventory-bug-05",
+  "repo": "inventory",
+  "split": "train",
+  "kind": "bug",
+  "detail": {
+   "kind": "operator",
+   "file": "inventory/models.py",
+   "style": "test_id",
+   "failing": "tests/test_models.py::test_total_value"
+  },
+  "prompt": "`python3 -m pytest tests/test_models.py::test_total_value` fails with: assert 1.5166666666666666 == (((0.5 * 10) + (2.0 * 3)) + (4.0 * 5)). Fix the bug in the package code (don't change the tests).",
+  "patch": [
+   {
+    "file": "inventory/models.py",
+    "old": "        return self.unit_price * self.quantity",
+    "new": "        return self.unit_price / self.quantity"
+   }
+  ]
+ },
+ {
+  "id": "inventory-bug-06",
+  "repo": "inventory",
+  "split": "train",
+  "kind": "bug",
+  "detail": {
+   "kind": "operator",
+   "file": "inventory/report.py",
+   "style": "vague",
+   "failing": "tests/test_report.py::test_low_stock_alert"
+  },
+  "prompt": "The test suite (`python3 -m pytest`) fails. Find the bug in the package code and fix it (don't change the tests).",
+  "patch": [
+   {
+    "file": "inventory/report.py",
+    "old": "    return \"Low stock: \" + \", \".join(skus)",
+    "new": "    return \"Low stock: \" - \", \".join(skus)"
+   }
+  ]
+ },
+ {
+  "id": "inventory-bug-07",
+  "repo": "inventory",
+  "split": "train",
+  "kind": "bug",
+  "detail": {
+   "kind": "negation",
+   "file": "inventory/report.py",
+   "style": "test_id",
+   "failing": "tests/test_report.py::test_low_stock_alert"
+  },
+  "prompt": "`python3 -m pytest tests/test_report.py::test_low_stock_alert` fails with: AssertionError: assert 'Low stock: ' == 'All items in stock.'. Fix the bug in the package code (don't change the tests).",
+  "patch": [
+   {
+    "file": "inventory/report.py",
+    "old": "    if not skus:",
+    "new": "    if skus:"
+   }
+  ]
+ },
+ {
+  "id": "inventory-rename-00",
+  "repo": "inventory",
+  "split": "train",
+  "kind": "rename",
+  "detail": {
+   "old": "bulk_price",
+   "new": "price_for_quantity"
+  },
+  "prompt": "Rename the function `bulk_price` to `price_for_quantity` everywhere in this project, including the tests, and make sure the tests still pass.",
+  "patch": []
+ },
+ {
+  "id": "inventory-rename-01",
+  "repo": "inventory",
+  "split": "train",
+  "kind": "rename",
+  "detail": {
+   "old": "format_money",
+   "new": "money_str"
+  },
+  "prompt": "Rename the function `format_money` to `money_str` everywhere in this project, including the tests, and make sure the tests still pass.",
+  "patch": []
+ },
+ {
+  "id": "inventory-feature-00",
+  "repo": "inventory",
+  "split": "train",
+  "kind": "feature",
+  "detail": {},
+  "prompt": "Add a method `remove(sku)` to `Inventory` in inventory/models.py that deletes an item and returns it; it should raise KeyError for an unknown sku.",
+  "patch": [],
+  "hidden_test": "import pytest\nfrom inventory.models import Inventory, Item\n\n\ndef test_remove():\n    inv = Inventory()\n    inv.add(Item('A1', 'apple', 1.0, 2))\n    item = inv.remove('A1')\n    assert item.name == 'apple' and inv.items == {}\n    with pytest.raises(KeyError):\n        inv.remove('A1')\n"
+ },
+ {
+  "id": "inventory-feature-01",
+  "repo": "inventory",
+  "split": "train",
+  "kind": "feature",
+  "detail": {},
+  "prompt": "Add a function `price_summary(inv)` to inventory/report.py that returns a dict with keys 'min', 'max' and 'mean' of the unit prices of the items (all 0.0 for an empty inventory).",
+  "patch": [],
+  "hidden_test": "from inventory.models import Inventory, Item\nfrom inventory.report import price_summary\n\n\ndef test_summary():\n    inv = Inventory()\n    assert price_summary(inv) == {'min': 0.0, 'max': 0.0, 'mean': 0.0}\n    inv.add(Item('A', 'a', 1.0))\n    inv.add(Item('B', 'b', 3.0))\n    assert price_summary(inv) == {'min': 1.0, 'max': 3.0, 'mean': 2.0}\n"
+ },
+ {
+  "id": "textkit-bug-00",
+  "repo": "textkit",
+  "split": "train",
+  "kind": "bug",
+  "detail": {
+   "kind": "operator",
+   "file": "textkit/transform.py",
+   "style": "vague",
+   "failing": "tests/test_transform.py::test_truncate"
+  },
+  "prompt": "The test suite (`python3 -m pytest`) fails. Find the bug in the package code and fix it (don't change the tests).",
+  "patch": [
+   {
+    "file": "textkit/transform.py",
+    "old": "    return text[: max(limit - len(suffix), 0)] + suffix",
+    "new": "    return text[: max(limit + len(suffix), 0)] + suffix"
+   }
+  ]
+ },
+ {
+  "id": "textkit-bug-01",
+  "repo": "textkit",
+  "split": "train",
+  "kind": "bug",
+  "detail": {
+   "kind": "operator",
+   "file": "textkit/stats.py",
+   "style": "test_id",
+   "failing": "tests/test_stats.py::test_reading_ease"
+  },
+  "prompt": "`python3 -m pytest tests/test_stats.py::test_reading_ease` fails with: AssertionError: assert 122.2 == 119.2. Fix the bug in the package code (don't change the tests).",
+  "patch": [
+   {
+    "file": "textkit/stats.py",
+    "old": "    return round(206.835 - 1.015 * len(ws) / len(ss) - 84.6 * syllables / len(ws), 1)",
+    "new": "    return round(206.835 - 1.015 / len(ws) / len(ss) - 84.6 * syllables / len(ws), 1)"
+   }
+  ]
+ },
+ {
+  "id": "textkit-bug-02",
+  "repo": "textkit",
+  "split": "train",
+  "kind": "bug",
+  "detail": {
+   "kind": "operator",
+   "file": "textkit/transform.py",
+   "style": "vague",
+   "failing": "tests/test_transform.py::test_wrap"
+  },
+  "prompt": "The test suite (`python3 -m pytest`) fails. Find the bug in the package code and fix it (don't change the tests).",
+  "patch": [
+   {
+    "file": "textkit/transform.py",
+    "old": "        elif len(current) + 1 + len(w) <= width:",
+    "new": "        elif len(current) + 1 - len(w) <= width:"
+   }
+  ]
+ },
+ {
+  "id": "textkit-bug-03",
+  "repo": "textkit",
+  "split": "train",
+  "kind": "bug",
+  "detail": {
+   "kind": "constant",
+   "file": "textkit/stats.py",
+   "style": "test_id",
+   "failing": "tests/test_stats.py::test_syllables"
+  },
+  "prompt": "`python3 -m pytest tests/test_stats.py::test_syllables` fails with: AssertionError: assert 2 == 1. Fix the bug in the package code (don't change the tests).",
+  "patch": [
+   {
+    "file": "textkit/stats.py",
+    "old": "    return max(count, 1)",
+    "new": "    return max(count, 2)"
+   }
+  ]
+ },
+ {
+  "id": "textkit-bug-04",
+  "repo": "textkit",
+  "split": "train",
+  "kind": "bug",
+  "detail": {
+   "kind": "operator",
+   "file": "textkit/tokens.py",
+   "style": "test_id",
+   "failing": "tests/test_tokens.py::test_ngrams"
+  },
+  "prompt": "`python3 -m pytest tests/test_tokens.py::test_ngrams` fails with: AssertionError: assert [] == [('a', 'b'), ('b', 'c')]. Fix the bug in the package code (don't change the tests).",
+  "patch": [
+   {
+    "file": "textkit/tokens.py",
+    "old": "    return [tuple(tokens[i:i + n]) for i in range(len(tokens) - n + 1)]",
+    "new": "    return [tuple(tokens[i:i + n]) for i in range(len(tokens) - n - 1)]"
+   }
+  ]
+ },
+ {
+  "id": "textkit-bug-05",
+  "repo": "textkit",
+  "split": "train",
+  "kind": "bug",
+  "detail": {
+   "kind": "comparison",
+   "file": "textkit/tokens.py",
+   "style": "vague",
+   "failing": "tests/test_tokens.py::test_ngrams"
+  },
+  "prompt": "The test suite (`python3 -m pytest`) fails. Find the bug in the package code and fix it (don't change the tests).",
+  "patch": [
+   {
+    "file": "textkit/tokens.py",
+    "old": "    if n < 1:",
+    "new": "    if n <= 1:"
+   }
+  ]
+ },
+ {
+  "id": "textkit-bug-06",
+  "repo": "textkit",
+  "split": "train",
+  "kind": "bug",
+  "detail": {
+   "kind": "operator",
+   "file": "textkit/tokens.py",
+   "style": "test_id",
+   "failing": "tests/test_tokens.py::test_ngrams"
+  },
+  "prompt": "`python3 -m pytest tests/test_tokens.py::test_ngrams` fails with: AssertionError: assert [('a',), ('b',)] == [('a', 'b'), ('b', 'c')]. Fix the bug in the package code (don't change the tests).",
+  "patch": [
+   {
+    "file": "textkit/tokens.py",
+    "old": "    return [tuple(tokens[i:i + n]) for i in range(len(tokens) - n + 1)]",
+    "new": "    return [tuple(tokens[i:i - n]) for i in range(len(tokens) - n + 1)]"
+   }
+  ]
+ },
+ {
+  "id": "textkit-bug-07",
+  "repo": "textkit",
+  "split": "train",
+  "kind": "bug",
+  "detail": {
+   "kind": "constant",
+   "file": "textkit/stats.py",
+   "style": "test_id",
+   "failing": "tests/test_stats.py::test_reading_ease"
+  },
+  "prompt": "`python3 -m pytest tests/test_stats.py::test_reading_ease` fails with: AssertionError: assert 119.19 == 119.2. Fix the bug in the package code (don't change the tests).",
+  "patch": [
+   {
+    "file": "textkit/stats.py",
+    "old": "    return round(206.835 - 1.015 * len(ws) / len(ss) - 84.6 * syllables / len(ws), 1)",
+    "new": "    return round(206.835 - 1.015 * len(ws) / len(ss) - 84.6 * syllables / len(ws), 2)"
+   }
+  ]
+ },
+ {
+  "id": "textkit-bug-08",
+  "repo": "textkit",
+  "split": "train",
+  "kind": "bug",
+  "detail": {
+   "kind": "comparison",
+   "file": "textkit/transform.py",
+   "style": "test_id",
+   "failing": "tests/test_transform.py::test_title_case"
+  },
+  "prompt": "`python3 -m pytest tests/test_transform.py::test_title_case` fails with: AssertionError: assert 'the Lord of the Rings' == 'The Lord of the Rings'. Fix the bug in the package code (don't change the tests).",
+  "patch": [
+   {
+    "file": "textkit/transform.py",
+    "old": "        if i > 0 and w.lower() in SMALL_WORDS:",
+    "new": "        if i >= 0 and w.lower() in SMALL_WORDS:"
+   }
+  ]
+ },
+ {
+  "id": "textkit-rename-00",
+  "repo": "textkit",
+  "split": "train",
+  "kind": "rename",
+  "detail": {
+   "old": "count_syllables",
+   "new": "syllable_count"
+  },
+  "prompt": "Rename the function `count_syllables` to `syllable_count` everywhere in this project, including the tests, and make sure the tests still pass.",
+  "patch": []
+ },
+ {
+  "id": "textkit-rename-01",
+  "repo": "textkit",
+  "split": "train",
+  "kind": "rename",
+  "detail": {
+   "old": "words",
+   "new": "tokenize_words"
+  },
+  "prompt": "Rename the function `words` to `tokenize_words` everywhere in this project, including the tests, and make sure the tests still pass.",
+  "patch": []
+ },
+ {
+  "id": "textkit-feature-00",
+  "repo": "textkit",
+  "split": "train",
+  "kind": "feature",
+  "detail": {},
+  "prompt": "Add a function `char_frequencies(text)` to textkit/stats.py that returns a dict mapping each lowercase letter in the text to its count (ignore everything that isn't a letter).",
+  "patch": [],
+  "hidden_test": "from textkit.stats import char_frequencies\n\n\ndef test_chars():\n    assert char_frequencies('Aa b!') == {'a': 2, 'b': 1}\n    assert char_frequencies('123') == {}\n"
+ },
+ {
+  "id": "textkit-feature-01",
+  "repo": "textkit",
+  "split": "train",
+  "kind": "feature",
+  "detail": {},
+  "prompt": "Add an optional `max_length` argument to `slugify` in textkit/transform.py: when given, the slug is cut to at most that many characters, and a separator left at the end is removed.",
+  "patch": [],
+  "hidden_test": "from textkit.transform import slugify\n\n\ndef test_max_length():\n    assert slugify('Hello World Again', max_length=11) == 'hello-world'\n    assert slugify('Hello World', max_length=6) == 'hello'\n    assert slugify('ab cd') == 'ab-cd'\n"
+ },
+ {
+  "id": "geometry-bug-00",
+  "repo": "geometry",
+  "split": "train",
+  "kind": "bug",
+  "detail": {
+   "kind": "comparison",
+   "file": "geometry/shapes.py",
+   "style": "test_id",
+   "failing": "tests/test_shapes.py::test_circle"
+  },
+  "prompt": "`python3 -m pytest tests/test_shapes.py::test_circle` fails with: assert False. Fix the bug in the package code (don't change the tests).",
+  "patch": [
+   {
+    "file": "geometry/shapes.py",
+    "old": "        return distance(self.center, p) <= self.radius",
+    "new": "        return distance(self.center, p) < self.radius"
+   }
+  ]
+ },
+ {
+  "id": "geometry-bug-01",
+  "repo": "geometry",
+  "split": "train",
+  "kind": "bug",
+  "detail": {
+   "kind": "constant",
+   "file": "geometry/shapes.py",
+   "style": "vague",
+   "failing": "tests/test_shapes.py::test_polygon_area"
+  },
+  "prompt": "The test suite (`python3 -m pytest`) fails. Find the bug in the package code and fix it (don't change the tests).",
+  "patch": [
+   {
+    "file": "geometry/shapes.py",
+    "old": "    return abs(total) / 2",
+    "new": "    return abs(total) / 3"
+   }
+  ]
+ },
+ {
+  "id": "geometry-bug-02",
+  "repo": "geometry",
+  "split": "train",
+  "kind": "bug",
+  "detail": {
+   "kind": "operator",
+   "file": "geometry/vector.py",
+   "style": "vague",
+   "failing": "tests/test_vector.py::test_products"
+  },
+  "prompt": "The test suite (`python3 -m pytest`) fails. Find the bug in the package code and fix it (don't change the tests).",
+  "patch": [
+   {
+    "file": "geometry/vector.py",
+    "old": "        return self.x * other.x + self.y * other.y",
+    "new": "        return self.x / other.x + self.y * other.y"
+   }
+  ]
+ },
+ {
+  "id": "geometry-bug-03",
+  "repo": "geometry",
+  "split": "train",
+  "kind": "bug",
+  "detail": {
+   "kind": "constant",
+   "file": "geometry/shapes.py",
+   "style": "vague",
+   "failing": "tests/test_collide.py::test_circle_rect"
+  },
+  "prompt": "The test suite (`python3 -m pytest`) fails. Find the bug in the package code and fix it (don't change the tests).",
+  "patch": [
+   {
+    "file": "geometry/shapes.py",
+    "old": "        if radius < 0:",
+    "new": "        if radius < 1:"
+   }
+  ]
+ },
+ {
+  "id": "geometry-bug-04",
+  "repo": "geometry",
+  "split": "train",
+  "kind": "bug",
+  "detail": {
+   "kind": "constant",
+   "file": "geometry/vector.py",
+   "style": "test_id",
+   "failing": "tests/test_vector.py::test_length"
+  },
+  "prompt": "`python3 -m pytest tests/test_vector.py::test_length` fails with: ZeroDivisionError: division by zero. Fix the bug in the package code (don't change the tests).",
+  "patch": [
+   {
+    "file": "geometry/vector.py",
+    "old": "        if n == 0:",
+    "new": "        if n == 1:"
+   }
+  ]
+ },
+ {
+  "id": "geometry-bug-05",
+  "repo": "geometry",
+  "split": "train",
+  "kind": "bug",
+  "detail": {
+   "kind": "operator",
+   "file": "geometry/vector.py",
+   "style": "test_id",
+   "failing": "tests/test_vector.py::test_arith"
+  },
+  "prompt": "`python3 -m pytest tests/test_vector.py::test_arith` fails with: AssertionError: assert Vec(x=3, y=-0...6666666666666) == Vec(x=3, y=-6). Fix the bug in the package code (don't change the tests).",
+  "patch": [
+   {
+    "file": "geometry/vector.py",
+    "old": "        return Vec(self.x * k, self.y * k)",
+    "new": "        return Vec(self.x * k, self.y / k)"
+   }
+  ]
+ },
+ {
+  "id": "geometry-bug-06",
+  "repo": "geometry",
+  "split": "train",
+  "kind": "bug",
+  "detail": {
+   "kind": "operator",
+   "file": "geometry/collide.py",
+   "style": "vague",
+   "failing": "tests/test_collide.py::test_circles"
+  },
+  "prompt": "The test suite (`python3 -m pytest`) fails. Find the bug in the package code and fix it (don't change the tests).",
+  "patch": [
+   {
+    "file": "geometry/collide.py",
+    "old": "    return distance(a.center, b.center) < a.radius + b.radius",
+    "new": "    return distance(a.center, b.center) < a.radius - b.radius"
+   }
+  ]
+ },
+ {
+  "id": "geometry-bug-07",
+  "repo": "geometry",
+  "split": "train",
+  "kind": "bug",
+  "detail": {
+   "kind": "comparison",
+   "file": "geometry/collide.py",
+   "style": "test_id",
+   "failing": "tests/test_collide.py::test_circles"
+  },
+  "prompt": "`python3 -m pytest tests/test_collide.py::test_circles` fails with: assert not True. Fix the bug in the package code (don't change the tests).",
+  "patch": [
+   {
+    "file": "geometry/collide.py",
+    "old": "    return distance(a.center, b.center) < a.radius + b.radius",
+    "new": "    return distance(a.center, b.center) <= a.radius + b.radius"
+   }
+  ]
+ },
+ {
+  "id": "geometry-bug-08",
+  "repo": "geometry",
+  "split": "train",
+  "kind": "bug",
+  "detail": {
+   "kind": "negation",
+   "file": "geometry/collide.py",
+   "style": "test_id",
+   "failing": "tests/test_collide.py::test_bounding_box"
+  },
+  "prompt": "`python3 -m pytest tests/test_collide.py::test_bounding_box` fails with: ValueError: no points. Fix the bug in the package code (don't change the tests).",
+  "patch": [
+   {
+    "file": "geometry/collide.py",
+    "old": "    if not points:",
+    "new": "    if points:"
+   }
+  ]
+ },
+ {
+  "id": "geometry-rename-00",
+  "repo": "geometry",
+  "split": "train",
+  "kind": "rename",
+  "detail": {
+   "old": "distance",
+   "new": "dist"
+  },
+  "prompt": "Rename the function `distance` to `dist` everywhere in this project, including the tests, and make sure the tests still pass.",
+  "patch": []
+ },
+ {
+  "id": "geometry-rename-01",
+  "repo": "geometry",
+  "split": "train",
+  "kind": "rename",
+  "detail": {
+   "old": "polygon_area",
+   "new": "shoelace_area"
+  },
+  "prompt": "Rename the function `polygon_area` to `shoelace_area` everywhere in this project, including the tests, and make sure the tests still pass.",
+  "patch": []
+ },
+ {
+  "id": "geometry-feature-00",
+  "repo": "geometry",
+  "split": "train",
+  "kind": "feature",
+  "detail": {},
+  "prompt": "Add a method `perimeter()` to both `Circle` and `Rect` in geometry/shapes.py.",
+  "patch": [],
+  "hidden_test": "import math\nfrom geometry.shapes import Circle, Rect\nfrom geometry.vector import Vec\n\n\ndef test_perimeter():\n    assert math.isclose(Circle(Vec(0, 0), 1).perimeter(), 2 * math.pi)\n    assert Rect(0, 0, 2, 3).perimeter() == 10\n"
+ },
+ {
+  "id": "geometry-feature-01",
+  "repo": "geometry",
+  "split": "train",
+  "kind": "feature",
+  "detail": {},
+  "prompt": "Add a function `centroid(points)` to geometry/vector.py that returns the mean point (a Vec) of a non-empty list of Vec, and raises ValueError for an empty list.",
+  "patch": [],
+  "hidden_test": "import pytest\nfrom geometry.vector import Vec, centroid\n\n\ndef test_centroid():\n    assert centroid([Vec(0, 0), Vec(2, 4)]) == Vec(1, 2)\n    with pytest.raises(ValueError):\n        centroid([])\n"
+ },
+ {
+  "id": "bank-bug-00",
+  "repo": "bank",
+  "split": "test",
+  "kind": "bug",
+  "detail": {
+   "kind": "constant",
+   "file": "bank/ledger.py",
+   "style": "vague",
+   "failing": "tests/test_ledger.py::test_free_then_fee"
+  },
+  "prompt": "The test suite (`python3 -m pytest`) fails. Find the bug in the package code and fix it (don't change the tests).",
+  "patch": [
+   {
+    "file": "bank/ledger.py",
+    "old": "        return sum(1 for src, _, _ in self.transfers if src == owner)",
+    "new": "        return sum(2 for src, _, _ in self.transfers if src == owner)"
+   }
+  ]
+ },
+ {
+  "id": "bank-bug-01",
+  "repo": "bank",
+  "split": "test",
+  "kind": "bug",
+  "detail": {
+   "kind": "operator",
+   "file": "bank/interest.py",
+   "style": "test_id",
+   "failing": "tests/test_interest.py::test_compound"
+  },
+  "prompt": "`python3 -m pytest tests/test_interest.py::test_compound` fails with: assert 8874 == 11268. Fix the bug in the package code (don't change the tests).",
+  "patch": [
+   {
+    "file": "bank/interest.py",
+    "old": "    amount = principal * (1 + rate / periods_per_year) ** (periods_per_year * years)",
+    "new": "    amount = principal / (1 + rate / periods_per_year) ** (periods_per_year * years)"
+   }
+  ]
+ },
+ {
+  "id": "bank-bug-02",
+  "repo": "bank",
+  "split": "test",
+  "kind": "bug",
+  "detail": {
+   "kind": "constant",
+   "file": "bank/interest.py",
+   "style": "vague",
+   "failing": "tests/test_interest.py::test_double"
+  },
+  "prompt": "The test suite (`python3 -m pytest`) fails. Find the bug in the package code and fix it (don't change the tests).",
+  "patch": [
+   {
+    "file": "bank/interest.py",
+    "old": "    if rate <= 0:",
+    "new": "    if rate <= 1:"
+   }
+  ]
+ },
+ {
+  "id": "bank-bug-03",
+  "repo": "bank",
+  "split": "test",
+  "kind": "bug",
+  "detail": {
+   "kind": "comparison",
+   "file": "bank/interest.py",
+   "style": "vague",
+   "failing": "tests/test_interest.py::test_compound"
+  },
+  "prompt": "The test suite (`python3 -m pytest`) fails. Find the bug in the package code and fix it (don't change the tests).",
+  "patch": [
+   {
+    "file": "bank/interest.py",
+    "old": "    if periods_per_year < 1:",
+    "new": "    if periods_per_year <= 1:"
+   }
+  ]
+ },
+ {
+  "id": "bank-bug-04",
+  "repo": "bank",
+  "split": "test",
+  "kind": "bug",
+  "detail": {
+   "kind": "operator",
+   "file": "bank/account.py",
+   "style": "test_id",
+   "failing": "tests/test_account.py::test_overdraft"
+  },
+  "prompt": "`python3 -m pytest tests/test_account.py::test_overdraft` fails with: assert 50 == 150. Fix the bug in the package code (don't change the tests).",
+  "patch": [
+   {
+    "file": "bank/account.py",
+    "old": "        return self.balance + self.overdraft_limit",
+    "new": "        return self.balance - self.overdraft_limit"
+   }
+  ]
+ },
+ {
+  "id": "bank-bug-05",
+  "repo": "bank",
+  "split": "test",
+  "kind": "bug",
+  "detail": {
+   "kind": "comparison",
+   "file": "bank/account.py",
+   "style": "test_id",
+   "failing": "tests/test_account.py::test_overdraft"
+  },
+  "prompt": "`python3 -m pytest tests/test_account.py::test_overdraft` fails with: AssertionError: assert not True. Fix the bug in the package code (don't change the tests).",
+  "patch": [
+   {
+    "file": "bank/account.py",
+    "old": "        return self.balance < 0",
+    "new": "        return self.balance <= 0"
+   }
+  ]
+ },
+ {
+  "id": "bank-bug-06",
+  "repo": "bank",
+  "split": "test",
+  "kind": "bug",
+  "detail": {
+   "kind": "comparison",
+   "file": "bank/ledger.py",
+   "style": "vague",
+   "failing": "tests/test_ledger.py::test_free_then_fee"
+  },
+  "prompt": "The test suite (`python3 -m pytest`) fails. Find the bug in the package code and fix it (don't change the tests).",
+  "patch": [
+   {
+    "file": "bank/ledger.py",
+    "old": "        return sum(1 for src, _, _ in self.transfers if src == owner)",
+    "new": "        return sum(1 for src, _, _ in self.transfers if src != owner)"
+   }
+  ]
+ },
+ {
+  "id": "bank-bug-07",
+  "repo": "bank",
+  "split": "test",
+  "kind": "bug",
+  "detail": {
+   "kind": "comparison",
+   "file": "bank/ledger.py",
+   "style": "test_id",
+   "failing": "tests/test_ledger.py::test_transfer_errors"
+  },
+  "prompt": "`python3 -m pytest tests/test_ledger.py::test_transfer_errors` fails with: bank.account.InsufficientFunds: bob cannot transfer 500. Fix the bug in the package code (don't change the tests).",
+  "patch": [
+   {
+    "file": "bank/ledger.py",
+    "old": "        if amount + fee > a.available():",
+    "new": "        if amount + fee >= a.available():"
+   }
+  ]
+ },
+ {
+  "id": "bank-bug-08",
+  "repo": "bank",
+  "split": "test",
+  "kind": "bug",
+  "detail": {
+   "kind": "constant",
+   "file": "bank/account.py",
+   "style": "test_id",
+   "failing": "tests/test_account.py::test_deposit_withdraw"
+  },
+  "prompt": "`python3 -m pytest tests/test_account.py::test_deposit_withdraw` fails with: Failed: DID NOT RAISE <class 'bank.account.InsufficientFunds'>. Fix the bug in the package code (don't change the tests).",
+  "patch": [
+   {
+    "file": "bank/account.py",
+    "old": "    def __init__(self, owner: str, balance: int = 0, overdraft_limit: int = 0):",
+    "new": "    def __init__(self, owner: str, balance: int = 0, overdraft_limit: int = 1):"
+   }
+  ]
+ },
+ {
+  "id": "bank-rename-00",
+  "repo": "bank",
+  "split": "test",
+  "kind": "rename",
+  "detail": {
+   "old": "fee_for",
+   "new": "transfer_fee"
+  },
+  "prompt": "Rename the function `fee_for` to `transfer_fee` everywhere in this project, including the tests, and make sure the tests still pass.",
+  "patch": []
+ },
+ {
+  "id": "bank-rename-01",
+  "repo": "bank",
+  "split": "test",
+  "kind": "rename",
+  "detail": {
+   "old": "compound",
+   "new": "compound_interest"
+  },
+  "prompt": "Rename the function `compound` to `compound_interest` everywhere in this project, including the tests, and make sure the tests still pass.",
+  "patch": []
+ },
+ {
+  "id": "bank-feature-00",
+  "repo": "bank",
+  "split": "test",
+  "kind": "feature",
+  "detail": {},
+  "prompt": "Add a method `statement()` to `Account` in bank/account.py that returns the history as lines like 'deposit 500' and 'withdraw 200', followed by a last line 'balance 300'.",
+  "patch": [],
+  "hidden_test": "from bank.account import Account\n\n\ndef test_statement():\n    a = Account('ann')\n    a.deposit(500)\n    a.withdraw(200)\n    assert a.statement() == ['deposit 500', 'withdraw 200', 'balance 300']\n"
+ },
+ {
+  "id": "bank-feature-01",
+  "repo": "bank",
+  "split": "test",
+  "kind": "feature",
+  "detail": {},
+  "prompt": "Add a method `close(owner)` to `Ledger` in bank/ledger.py: it removes the account and returns its balance, and raises ValueError if the balance is negative.",
+  "patch": [],
+  "hidden_test": "import pytest\nfrom bank.ledger import Ledger\n\n\ndef test_close():\n    led = Ledger()\n    led.open('ann', 300)\n    led.open('bob', 0, overdraft_limit=100)\n    led.accounts['bob'].withdraw(50)\n    assert led.close('ann') == 300\n    assert 'ann' not in led.accounts\n    with pytest.raises(ValueError):\n        led.close('bob')\n"
+ },
+ {
+  "id": "scheduler-bug-00",
+  "repo": "scheduler",
+  "split": "test",
+  "kind": "bug",
+  "detail": {
+   "kind": "constant",
+   "file": "scheduler/intervals.py",
+   "style": "test_id",
+   "failing": "tests/test_intervals.py::test_overlaps"
+  },
+  "prompt": "`python3 -m pytest tests/test_intervals.py::test_overlaps` fails with: assert False. Fix the bug in the package code (don't change the tests).",
+  "patch": [
+   {
+    "file": "scheduler/intervals.py",
+    "old": "    return a[0] < b[1] and b[0] < a[1]",
+    "new": "    return a[0] < b[1] and b[1] < a[1]"
+   }
+  ]
+ },
+ {
+  "id": "scheduler-bug-01",
+  "repo": "scheduler",
+  "split": "test",
+  "kind": "bug",
+  "detail": {
+   "kind": "constant",
+   "file": "scheduler/intervals.py",
+   "style": "vague",
+   "failing": "tests/test_intervals.py::test_merge"
+  },
+  "prompt": "The test suite (`python3 -m pytest`) fails. Find the bug in the package code and fix it (don't change the tests).",
+  "patch": [
+   {
+    "file": "scheduler/intervals.py",
+    "old": "            out[-1] = (out[-1][0], max(out[-1][1], end))",
+    "new": "            out[-2] = (out[-1][0], max(out[-1][1], end))"
+   }
+  ]
+ },
+ {
+  "id": "scheduler-bug-02",
+  "repo": "scheduler",
+  "split": "test",
+  "kind": "bug",
+  "detail": {
+   "kind": "boolean",
+   "file": "scheduler/intervals.py",
+   "style": "vague",
+   "failing": "tests/test_intervals.py::test_merge"
+  },
+  "prompt": "The test suite (`python3 -m pytest`) fails. Find the bug in the package code and fix it (don't change the tests).",
+  "patch": [
+   {
+    "file": "scheduler/intervals.py",
+    "old": "        if out and start <= out[-1][1]:",
+    "new": "        if out or start <= out[-1][1]:"
+   }
+  ]
+ },
+ {
+  "id": "scheduler-bug-03",
+  "repo": "scheduler",
+  "split": "test",
+  "kind": "bug",
+  "detail": {
+   "kind": "constant",
+   "file": "scheduler/clock.py",
+   "style": "vague",
+   "failing": "tests/test_clock.py::test_duration"
+  },
+  "prompt": "The test suite (`python3 -m pytest`) fails. Find the bug in the package code and fix it (don't change the tests).",
+  "patch": [
+   {
+    "file": "scheduler/clock.py",
+    "old": "    h, m = divmod(minutes, 60)",
+    "new": "    h, m = divmod(minutes, 61)"
+   }
+  ]
+ },
+ {
+  "id": "scheduler-bug-04",
+  "repo": "scheduler",
+  "split": "test",
+  "kind": "bug",
+  "detail": {
+   "kind": "constant",
+   "file": "scheduler/clock.py",
+   "style": "vague",
+   "failing": "tests/test_clock.py::test_parse"
+  },
+  "prompt": "The test suite (`python3 -m pytest`) fails. Find the bug in the package code and fix it (don't change the tests).",
+  "patch": [
+   {
+    "file": "scheduler/clock.py",
+    "old": "    return h * 60 + m",
+    "new": "    return h * 61 + m"
+   }
+  ]
+ },
+ {
+  "id": "scheduler-bug-05",
+  "repo": "scheduler",
+  "split": "test",
+  "kind": "bug",
+  "detail": {
+   "kind": "boolean",
+   "file": "scheduler/queue.py",
+   "style": "test_id",
+   "failing": "tests/test_queue.py::test_plan"
+  },
+  "prompt": "`python3 -m pytest tests/test_queue.py::test_plan` fails with: IndexError: list index out of range. Fix the bug in the package code (don't change the tests).",
+  "patch": [
+   {
+    "file": "scheduler/queue.py",
+    "old": "        while self._heap and t + self._heap[0].minutes <= end:",
+    "new": "        while self._heap or t + self._heap[0].minutes <= end:"
+   }
+  ]
+ },
+ {
+  "id": "scheduler-bug-06",
+  "repo": "scheduler",
+  "split": "test",
+  "kind": "bug",
+  "detail": {
+   "kind": "constant",
+   "file": "scheduler/clock.py",
+   "style": "test_id",
+   "failing": "tests/test_clock.py::test_parse"
+  },
+  "prompt": "`python3 -m pytest tests/test_clock.py::test_parse` fails with: ValueError: bad time ' 0:05'. Fix the bug in the package code (don't change the tests).",
+  "patch": [
+   {
+    "file": "scheduler/clock.py",
+    "old": "    if not (0 <= h < 24 and 0 <= m < 60):",
+    "new": "    if not (1 <= h < 24 and 0 <= m < 60):"
+   }
+  ]
+ },
+ {
+  "id": "scheduler-bug-07",
+  "repo": "scheduler",
+  "split": "test",
+  "kind": "bug",
+  "detail": {
+   "kind": "comparison",
+   "file": "scheduler/queue.py",
+   "style": "vague",
+   "failing": "tests/test_queue.py::test_bad_minutes"
+  },
+  "prompt": "The test suite (`python3 -m pytest`) fails. Find the bug in the package code and fix it (don't change the tests).",
+  "patch": [
+   {
+    "file": "scheduler/queue.py",
+    "old": "        if minutes <= 0:",
+    "new": "        if minutes < 0:"
+   }
+  ]
+ },
+ {
+  "id": "scheduler-bug-08",
+  "repo": "scheduler",
+  "split": "test",
+  "kind": "bug",
+  "detail": {
+   "kind": "operator",
+   "file": "scheduler/queue.py",
+   "style": "test_id",
+   "failing": "tests/test_queue.py::test_plan"
+  },
+  "prompt": "`python3 -m pytest tests/test_queue.py::test_plan` fails with: AssertionError: assert [('x', 540), ...), ('z', 645)] == [('x', 540), ('y', 600)]. Fix the bug in the package code (don't change the tests).",
+  "patch": [
+   {
+    "file": "scheduler/queue.py",
+    "old": "        while self._heap and t + self._heap[0].minutes <= end:",
+    "new": "        while self._heap and t - self._heap[0].minutes <= end:"
+   }
+  ]
+ },
+ {
+  "id": "scheduler-rename-00",
+  "repo": "scheduler",
+  "split": "test",
+  "kind": "rename",
+  "detail": {
+   "old": "merge",
+   "new": "merge_intervals"
+  },
+  "prompt": "Rename the function `merge` to `merge_intervals` everywhere in this project, including the tests, and make sure the tests still pass.",
+  "patch": []
+ },
+ {
+  "id": "scheduler-rename-01",
+  "repo": "scheduler",
+  "split": "test",
+  "kind": "rename",
+  "detail": {
+   "old": "parse_hhmm",
+   "new": "parse_time"
+  },
+  "prompt": "Rename the function `parse_hhmm` to `parse_time` everywhere in this project, including the tests, and make sure the tests still pass.",
+  "patch": []
+ },
+ {
+  "id": "scheduler-feature-00",
+  "repo": "scheduler",
+  "split": "test",
+  "kind": "feature",
+  "detail": {},
+  "prompt": "Add a function `split_long(intervals, max_length)` to scheduler/intervals.py that splits every interval longer than max_length into consecutive pieces of at most max_length minutes.",
+  "patch": [],
+  "hidden_test": "from scheduler.intervals import split_long\n\n\ndef test_split():\n    assert split_long([(0, 25), (30, 35)], 10) == [(0, 10), (10, 20), (20, 25), (30, 35)]\n"
+ },
+ {
+  "id": "scheduler-feature-01",
+  "repo": "scheduler",
+  "split": "test",
+  "kind": "feature",
+  "detail": {},
+  "prompt": "Add a method `peek()` to `JobQueue` in scheduler/queue.py that returns the next job without removing it (IndexError if empty), and a method `total_minutes()` with the sum of all queued jobs.",
+  "patch": [],
+  "hidden_test": "import pytest\nfrom scheduler.queue import JobQueue\n\n\ndef test_peek_total():\n    q = JobQueue()\n    with pytest.raises(IndexError):\n        q.peek()\n    q.push('a', 2, 20)\n    q.push('b', 1, 15)\n    assert q.peek().name == 'b' and len(q) == 2\n    assert q.total_minutes() == 35\n"
+ }
+]

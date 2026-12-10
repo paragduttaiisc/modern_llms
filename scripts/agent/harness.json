@@ -1,0 +1,73 @@
+{
+  "name": "default",
+  "_doc": "Default harness for pi_proxy.py. A workspace can override any key with <cwd>/.pi/harness.json (deep-merged). {cwd} is filled in.",
+  "system_prompt": "You are a coding agent working in {cwd} on Linux (run Python with python3). You solve the user's task with the tools below: call a tool, read its result, then decide the next step.\n\nHow to work:\n- Look before you change anything: find code with bash (ls, grep -rn, find) and read the relevant part of a file with read.\n- Change a file with edit: copy old_text exactly from the file (a few unique lines are enough); new_text replaces it. Use write only to create a new file.\n- After changing code, run it or its tests with bash to check that it works.\n- If a call fails, read the error and fix the cause. Never repeat the same call.\n- For a task with many steps, keep a short plan and what you found in .pi/MEMORY.md (write); it is shown to you on every turn.\n- The files named in the task are shown below with their current content (updated after every change), so you don't need to read them again.\n- When the task is done, reply with a short summary of what you changed, without a tool call.",
+  "tools": {
+    "read": {"description": "Read a text file (up to 200 lines from offset).",
+             "params": {"path": "File path", "offset": "First line to read, 1-based", "limit": "Number of lines"}},
+    "bash": {"description": "Run a bash command in the working directory and return its output.",
+             "params": {"command": "The command"}},
+    "edit": {"description": "Replace a snippet of a file. old_text must appear exactly once in the file.",
+             "params": {"path": "File path", "old_text": "Exact text to replace", "new_text": "New text"}},
+    "write": {"description": "Create or overwrite a file.",
+              "params": {"path": "File path", "content": "Full file content"}}
+  },
+  "sampling": {"temperature": 0.2, "retry_temperature": 0.7, "greedy_attempts": 2, "top_p": 0.95,
+               "max_new_tokens": 1024, "max_attempts": 4},
+  "context": {
+    "task_chars": 3000,
+    "newest_result_chars": 6000,
+    "older_result_chars": 1200,
+    "older_call_arg_chars": 800,
+    "project_notes_chars": 1500,
+    "memory_chars": 1500,
+    "log_lines": 30
+  },
+  "workspace": {
+    "enabled": true,
+    "chars": 7000,
+    "max_tree": 80,
+    "show_tree": true,
+    "named_files": true,
+    "recent_files": 3,
+    "local_imports": true,
+    "file_chars": 3000,
+    "keyword_hits": 12,
+    "auto_tests": false,
+    "traceback_code": false,
+    "test_chars": 1500,
+    "retrieval": "none",
+    "retrieval_chars": 2500
+  },
+  "memory": {"enabled": true, "path": ".pi/MEMORY.md"},
+  "forcing": {
+    "enabled": true,
+    "first_step": true,
+    "plan_prefill": true,
+    "max_steps": 30,
+    "max_fails_in_a_row": 3,
+    "hard_stop_steps": 40,
+    "reasons": {
+      "refusal": "you can do this with the tools; take the first step",
+      "question": "don't ask; find the answer with the tools",
+      "no_change_yet": "the task asks for a change and no file has been changed yet; make the change with edit or write",
+      "unverified_change": "you changed code but haven't run it; check it with bash",
+      "last_failed": "the last call failed; fix the cause",
+      "run_failed": "the last run still fails and nothing has changed since; fix the code the error points to",
+      "announce": "make the call now instead of describing it"
+    }
+  },
+  "repairs": {
+    "json_calls": true,
+    "fence_calls": true,
+    "edit_fuzzy": true,
+    "write_guard": true,
+    "read_dir_to_ls": true,
+    "read_limit": 200,
+    "python3_rewrite": true,
+    "duplicate_window": 4,
+    "no_repeat_edits": true,
+    "reject_noop_edits": true,
+    "duplicate_note": "you already ran {tool} with these arguments and its result is above; use it and take the next step"
+  }
+}

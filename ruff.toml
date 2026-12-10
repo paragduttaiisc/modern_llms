@@ -1,5 +1,8 @@
 # Ruff settings for this repository (`ruff check .`).
 
+# Seed projects for the coding-agent tasks are fixtures, not repo code.
+extend-exclude = ["scripts/agent/task_repos"]
+
 [lint]
 # Ruff >= 0.16 no longer enables E402 / E731 by default; keep checking them so
 # the `noqa` markers on the intentional exceptions stay meaningful.

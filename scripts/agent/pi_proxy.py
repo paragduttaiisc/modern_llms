@@ -1,8 +1,14 @@
 """Adapter between the pi coding agent and our model's vLLM server.
 
-    python scripts/agent/pi_proxy.py [--upstream http://127.0.0.1:8000] [--port 8001]
+    python scripts/agent/pi_proxy.py [--upstream http://127.0.0.1:8000] [--port 8001] [--config harness.json]
 
 and point pi's provider `baseUrl` at http://127.0.0.1:8001/v1. Stdlib only.
+
+Everything tunable (system prompt, tool descriptions, budgets, sampling, which
+forcing rules and repairs are on) is in a harness config: `harness.json` next
+to this file, deep-merged with `<cwd>/.pi/harness.json` when the workspace has
+one (re-read when it changes). So different workspaces can run different
+harnesses through one proxy, which is what the harness optimizer relies on.
 
 pi is written for large models: a 2.3k-character system prompt about pi itself,
 nested tool schemas, and a context that grows without limit. Our model has an
@@ -62,51 +68,36 @@ Every exchange is appended to `--log` (JSONL) for debugging.
 from __future__ import annotations
 
 import argparse
+import ast
 import copy
 import json
 import os
 import re
 import shutil
+import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "rag"))
+from code_graph import BM25Chunks, PyRepo  # scripts/rag/code_graph.py (stdlib only)
+
 MAX_CTX = 8192
-MAX_NEW = 1024
 CHARS_PER_TOKEN = 3.0          # conservative for code; a 400 from vLLM shrinks the budget and retries
-CONTEXT_FILE_CHARS = 1500
-MEMORY_CHARS = 1500
-NEWEST_RESULT_CHARS = 6000
-OLDER_RESULT_CHARS = 1200
-READ_LIMIT = 200
+DEFAULT_CONFIG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "harness.json")
 
 HAVE_PYTHON = shutil.which("python") is not None
 PYTHON_CMD = re.compile(r"(^|[;&|(`]\s*|\s)python(?=\s|$)")
 
-SYSTEM = """You are a coding agent working in {cwd} on Linux (run Python with python3). You solve the user's task with the tools below: call a tool, read its result, then decide the next step.
-
-How to work:
-- Look before you change anything: find code with bash (ls, grep -rn, find) and read the relevant part of a file with read.
-- Change a file with edit: copy old_text exactly from the file (a few unique lines are enough); new_text replaces it. Use write only to create a new file.
-- After changing code, run it or its tests with bash to check that it works.
-- If a call fails, read the error and fix the cause. Never repeat the same call.
-- For a task with many steps, keep a short plan and what you found in .pi/MEMORY.md (write); it is shown to you on every turn.
-- The files named in the task are shown below with their current content (updated after every change), so you don't need to read them again.
-- When the task is done, reply with a short summary of what you changed, without a tool call."""
-
+# Parameter types and required arguments of the four tools the proxy rewrites; descriptions come from the config.
 TOOLS = {
-    "read": ("Read a text file (up to 200 lines from offset).",
-             {"path": ("string", "File path"), "offset": ("integer", "First line to read, 1-based"),
-              "limit": ("integer", "Number of lines")}, ["path"]),
-    "bash": ("Run a bash command in the working directory and return its output.",
-             {"command": ("string", "The command")}, ["command"]),
-    "edit": ("Replace a snippet of a file. old_text must appear exactly once in the file.",
-             {"path": ("string", "File path"), "old_text": ("string", "Exact text to replace"),
-              "new_text": ("string", "New text")}, ["path", "old_text", "new_text"]),
-    "write": ("Create or overwrite a file.",
-              {"path": ("string", "File path"), "content": ("string", "Full file content")}, ["path", "content"]),
+    "read": ({"path": "string", "offset": "integer", "limit": "integer"}, ["path"]),
+    "bash": ({"command": "string"}, ["command"]),
+    "edit": ({"path": "string", "old_text": "string", "new_text": "string"}, ["path", "old_text", "new_text"]),
+    "write": ({"path": "string", "content": "string"}, ["path", "content"]),
 }
 TOOL_ALIASES = {
     "read_file": "read", "cat": "read", "view": "read", "open_file": "read", "view_file": "read",
@@ -130,6 +121,30 @@ ARG_ALIASES = {
 REFUSAL = re.compile(r"\b(I'?m sorry|I cannot|I can'?t|I am unable|I'm unable|as an AI)\b", re.IGNORECASE)
 ANNOUNCE = re.compile(r"\b(let me|I'll|I will|I'm going to|start by|first,? I|next,? I|now I)\b", re.IGNORECASE)
 FENCE = re.compile(r"```(bash|sh|shell|console|python|py)?[ \t]*\n(.*?)```", re.DOTALL)
+
+
+# ---- harness config ---------------------------------------------------------------------------
+def deep_merge(base: dict, over: dict) -> dict:
+    out = dict(base)
+    for k, v in over.items():
+        out[k] = deep_merge(out[k], v) if isinstance(v, dict) and isinstance(out.get(k), dict) else v
+    return out
+
+
+_config_cache: dict[tuple, dict] = {}
+
+
+def load_config(cwd: str, default_path: str = DEFAULT_CONFIG) -> dict:
+    """Default harness config deep-merged with `<cwd>/.pi/harness.json` (cached by mtime)."""
+    paths = [default_path, os.path.join(cwd, ".pi", "harness.json")]
+    key = tuple((q, os.path.getmtime(q)) for q in paths if os.path.isfile(q))
+    if key not in _config_cache:
+        cfg: dict = {}
+        for q, _ in key:
+            with open(q, encoding="utf-8") as f:
+                cfg = deep_merge(cfg, json.load(f))
+        _config_cache[key] = cfg
+    return _config_cache[key]
 
 
 # ---- message helpers --------------------------------------------------------------------------
@@ -193,17 +208,19 @@ def parse_pi_system(system: str) -> tuple[str, str]:
     return cwd, ctx
 
 
-def model_tools(pi_tools: list[dict]) -> list[dict]:
+def model_tools(pi_tools: list[dict], cfg: dict) -> list[dict]:
     out = []
     for t in pi_tools:
         f = t.get("function", t)
         name = f["name"]
         if name in TOOLS:
-            desc, props, req = TOOLS[name]
+            types, req = TOOLS[name]
+            text = cfg["tools"][name]
             out.append({"type": "function", "function": {
-                "name": name, "description": desc, "parameters": {
+                "name": name, "description": text["description"], "parameters": {
                     "type": "object", "required": req,
-                    "properties": {k: {"type": ty, "description": d} for k, (ty, d) in props.items()}}}})
+                    "properties": {k: {"type": ty, "description": text["params"].get(k, "")}
+                                   for k, ty in types.items()}}}})
         else:       # other built-in or extension tools: keep, with a one-sentence description
             params = copy.deepcopy(f.get("parameters", {}))
             for p in params.get("properties", {}).values():
@@ -234,8 +251,6 @@ SKIP = {".git", ".pi", "node_modules", "__pycache__", ".venv", "venv", ".mypy_ca
 TEXT_EXT = {".py", ".md", ".txt", ".json", ".toml", ".yaml", ".yml", ".cfg", ".ini", ".sh", ".js", ".ts",
             ".tsx", ".jsx", ".java", ".c", ".h", ".cpp", ".hpp", ".rs", ".go", ".rb", ".html", ".css", ".conf"}
 STOP = {"the", "this", "that", "with", "from", "have", "into", "when", "what", "where", "which", "there", "their", "them", "then", "than", "file", "files", "code", "project", "change", "make", "sure", "please", "should", "would", "could", "about", "after", "before", "every", "using", "fails", "fail", "fix", "find", "found", "tests", "test", "run", "running", "create", "write", "called", "function", "functions", "number", "numbers", "print", "line", "lines", "also", "only", "each", "other", "does", "dont", "don't", "need", "want", "like", "just", "some", "more", "most", "will", "shall", "must"}
-WORKSPACE_CHARS = 7000
-MAX_TREE = 80
 
 
 def list_files(cwd: str) -> list[str]:
@@ -295,16 +310,17 @@ def touched_paths(messages: list[dict]) -> list[str]:
     return out
 
 
-def workspace_context(cwd: str, task: str, messages: list[dict], chars: int) -> str:
+def workspace_context(cwd: str, task: str, messages: list[dict], chars: int, ws: dict) -> str:
     files = list_files(cwd)
     fset = set(files)
     parts = []
-    tree = files[:MAX_TREE]
-    parts.append("Files in the working directory:\n" + "\n".join(tree)
-                 + (f"\n... and {len(files) - MAX_TREE} more" if len(files) > MAX_TREE else ""))
+    if ws["show_tree"]:
+        n = ws["max_tree"]
+        parts.append("Files in the working directory:\n" + "\n".join(files[:n])
+                     + (f"\n... and {len(files) - n} more" if len(files) > n else ""))
 
     # Files to show: named in the task, touched recently, and local imports of those.
-    named = [f for f in files if re.search(r"(?<![\w/.])" + re.escape(f) + r"(?![\w])", task)
+    named = [] if not ws["named_files"] else [f for f in files if re.search(r"(?<![\w/.])" + re.escape(f) + r"(?![\w])", task)
              or re.search(r"(?<![\w/.])" + re.escape(os.path.basename(f)) + r"(?![\w])", task)]
     recent = []
     for p in touched_paths(messages):
@@ -312,18 +328,18 @@ def workspace_context(cwd: str, task: str, messages: list[dict], chars: int) -> 
         if rel in fset:
             recent.append(rel)
     show = []
-    for f in recent[:3] + named:
+    for f in recent[:ws["recent_files"]] + named:
         if f not in show:
             show.append(f)
     for f in list(show):
-        if f.endswith(".py"):
+        if ws["local_imports"] and f.endswith(".py"):
             show += [g for g in local_imports(cwd, f, fset) if g not in show]
 
     # Lines that mention words from the task (catches "retries" -> MAX_RETRIES).
     words = {w.lower() for w in re.findall(r"[A-Za-z_][A-Za-z0-9_]{3,}", task)} - STOP
     stems = {w[:5] if len(w) > 6 else w for w in words}
     hits = []
-    if stems:
+    if stems and ws["keyword_hits"] > 0:
         pat = re.compile("|".join(re.escape(x) for x in sorted(stems)), re.IGNORECASE)
         for f in files:
             if os.path.splitext(f)[1] not in TEXT_EXT or f in show:
@@ -337,7 +353,7 @@ def workspace_context(cwd: str, task: str, messages: list[dict], chars: int) -> 
             if len(hits) > 40:
                 break
 
-    used = len(parts[0])
+    used = sum(len(x) for x in parts)
     shown = []
     for f in show:
         src = read_text(os.path.join(cwd, f))
@@ -346,18 +362,176 @@ def workspace_context(cwd: str, task: str, messages: list[dict], chars: int) -> 
         room = chars - used - 200
         if room < 300:
             break
-        body = clip(src, min(3000, room))
+        body = clip(src, min(ws["file_chars"], room))
         shown.append(f"--- {f} (current content) ---\n{body.rstrip()}\n--- end of {f} ---")
         used += len(body) + 60
     if shown:
         parts.append("\n\n".join(shown))
     if hits and used < chars - 300:
-        parts.append("Lines mentioning words from the task:\n" + "\n".join(hits[:12]))
-    return "\n\n".join(parts)
+        parts.append("Lines mentioning words from the task:\n" + "\n".join(hits[:ws["keyword_hits"]]))
+        used += len(parts[-1])
+    if ws.get("auto_tests") and used < chars - 500:
+        test_part = test_context(cwd, files, ws, chars - used)
+        if test_part:
+            parts.append(test_part)
+            used += len(test_part)
+    mode = ws.get("retrieval", "none")
+    room = min(ws["retrieval_chars"], chars - used)
+    if mode != "none" and room > 300:
+        last = next((text_of(m.get("content")) for m in reversed(messages) if m["role"] == "tool"), "")
+        parts += retrieved_context(cwd, mode, show, task + "\n" + last[-2000:], room)
+    return "\n\n".join(p for p in parts if p)
 
 
-def build_messages(req: dict, budget_scale: float = 1.0) -> tuple[list[dict], dict]:
+TB_FRAME = re.compile(r'(?:File "([^"]+)", line (\d+)|^([\w/.-]+\.py):(\d+):)', re.MULTILINE)
+
+
+def enclosing_function(src: str, line: int) -> tuple[int, int] | None:
+    """(first, last) line of the innermost function containing `line`."""
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return None
+    best = None
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.end_lineno is not None:
+            first = min([node.lineno] + [d.lineno for d in node.decorator_list])
+            if first <= line <= node.end_lineno and (best is None or first >= best[0]):
+                best = (first, node.end_lineno)
+    return best
+
+
+def test_context(cwd: str, files: list[str], ws: dict, chars: int) -> str:
+    """Run the test suite and show its failure, plus the package functions in the traceback."""
+    if not any(os.path.basename(f).startswith("test_") and f.endswith(".py") for f in files):
+        return ""
+    try:
+        r = subprocess.run([sys.executable, "-m", "pytest", "-x", "-q", "--tb=short", "--no-header",
+                            "-p", "no:cacheprovider"],
+                           cwd=cwd, capture_output=True, text=True, timeout=60, check=False,
+                           env={**os.environ, "COLUMNS": "200", "PYTHONDONTWRITEBYTECODE": "1"})
+        out = r.stdout + r.stderr
+    except subprocess.TimeoutExpired:
+        return "Current test result: the test suite timed out after 60 s."
+    if r.returncode == 0:
+        return "Current test result: all tests pass (python3 -m pytest)."
+    out = "\n".join(y for y in (re.sub(r"\s*[=_!]{5,}\s*", " ", x).strip() for x in out.strip().split("\n"))
+                    if y and y != "FAILURES")
+    text = "Current test result (python3 -m pytest -x, run just now):\n" + clip(out.strip(), ws.get("test_chars", 1500))
+    if not ws.get("traceback_code"):
+        return text
+    shown: set = set()
+    frags = code_under_test(cwd, out, shown)
+    for m in TB_FRAME.finditer(out):
+        path, line = (m.group(1), m.group(2)) if m.group(1) else (m.group(3), m.group(4))
+        rel = os.path.relpath(path, cwd) if os.path.isabs(path) else os.path.normpath(path)
+        if rel.startswith("..") or os.path.basename(rel).startswith("test_") or rel not in files:
+            continue
+        src = read_text(os.path.join(cwd, rel)) or ""
+        span = enclosing_function(src, int(line))
+        if span is None or (rel, span) in shown:
+            continue
+        shown.add((rel, span))
+        lines = src.split("\n")[span[0] - 1: span[1]]
+        frags.append(f"# {rel}\n" + "\n".join(f"{span[0] + i}: {x}" for i, x in enumerate(lines)))
+    if frags:
+        text += "\n\nCode in the failing call path (current content, with line numbers):\n" + "\n\n".join(frags)
+    return clip(text, chars)
+
+
+def code_under_test(cwd: str, out: str, shown: set) -> list[str]:
+    """Source of the package functions (and methods) the failing test calls, found through its imports,
+    plus the same-module functions those call."""
+    m = re.search(r"^FAILED ([^\s:]+\.py)::(\w+)", out, re.MULTILINE) or \
+        re.search(r"^([^\s:]+\.py):\d+: in (test\w*)", out, re.MULTILINE)
+    if not m:
+        return []
+    test_rel, test_name = m.group(1), m.group(2)
+    repo = PyRepo(cwd)
+    tree = repo.modules[test_rel].tree if test_rel in repo.modules else None
+    if tree is None:
+        return []
+    fn = next((n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == test_name), None)
+    if fn is None:
+        return []
+    test_mod = repo.modules[test_rel]
+    names = [n.id for n in ast.walk(fn) if isinstance(n, ast.Name)]
+    for helper in [test_mod.defs[x] for x in dict.fromkeys(names) if isinstance(test_mod.defs.get(x), ast.FunctionDef)]:
+        names += [n.id for n in ast.walk(helper) if isinstance(n, ast.Name)]       # e.g. a make_inv() fixture
+    attrs = {n.attr for n in ast.walk(fn) if isinstance(n, ast.Attribute)}
+    targets: list[tuple[str, ast.stmt]] = []        # (module path, function node)
+
+    def add_def(path: str, node: ast.stmt, follow: bool) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if (path, node.lineno) not in [(p, n.lineno) for p, n in targets]:
+                targets.append((path, node))
+                if follow:       # one hop: same-module functions it calls
+                    mod = repo.modules[path]
+                    for c in ast.walk(node):
+                        if isinstance(c, ast.Name) and c.id in mod.defs and c.id != node.name:
+                            add_def(path, mod.defs[c.id], False)
+        elif isinstance(node, ast.ClassDef):
+            for b in node.body:
+                if isinstance(b, (ast.FunctionDef, ast.AsyncFunctionDef)) and b.name in attrs:
+                    add_def(path, b, True)
+
+    for name in dict.fromkeys(names):
+        r = repo.resolve_name(test_rel, name)
+        if r and r[0] == "def" and not os.path.basename(r[1]).startswith("test_"):
+            node = repo.modules[r[1]].defs.get(r[2])
+            if node is not None:
+                add_def(r[1], node, True)
+    frags = []
+    for path, node in targets:
+        span = (min([node.lineno] + [d.lineno for d in getattr(node, "decorator_list", [])]), node.end_lineno or node.lineno)
+        if (path, span) in shown:
+            continue
+        shown.add((path, span))
+        lines = repo.modules[path].lines[span[0] - 1: span[1]]
+        frags.append(f"# {path}\n" + "\n".join(f"{span[0] + i}: {x}" for i, x in enumerate(lines)))
+    return frags
+
+
+def retrieved_context(cwd: str, mode: str, shown: list[str], query: str, chars: int) -> list[str]:
+    """Code from other files: definitions the shown files use (import graph) and/or BM25 chunks for
+    the task + last tool result (scripts/rag/code_graph.py)."""
+    out = []
+    shown_set = set(shown)
+    graph_chars = chars // 2 if mode == "graph_bm25" else chars
+    if mode in ("graph", "graph_bm25") and shown:
+        repo = PyRepo(cwd)
+        frags, used, seen = [], 0, set()
+        for f in shown:
+            if f not in repo.modules:
+                continue
+            for u in repo.retrieve(f, repo.modules[f].source, max_units=12, exclude=shown_set):
+                if u.key in seen or used + len(u.text) > graph_chars:
+                    continue
+                seen.add(u.key)
+                frags.append(f"# {u.path}\n{u.text.rstrip()}")
+                used += len(u.text) + len(u.path) + 4
+        if frags:
+            out.append("Definitions from other files that these files use:\n" + "\n\n".join(frags))
+    if mode in ("bm25", "graph_bm25"):
+        budget = chars - sum(len(x) for x in out)
+        hits, used, taken = [], 0, []
+        for _, path, start, text in BM25Chunks(cwd, exclude=shown_set).search(query, k=20):
+            if any(p == path and abs(start - s0) < 10 for p, s0 in taken):    # overlapping windows
+                continue
+            body = "\n".join(f"{start + i + 1}: {line}" for i, line in enumerate(text.split("\n")))
+            if used + len(body) > budget:
+                break
+            taken.append((path, start))
+            hits.append(f"# {path}\n{body}")
+            used += len(body) + len(path) + 4
+        if hits:
+            out.append("Code that may be relevant (search on the task and the last result):\n" + "\n\n".join(hits))
+    return out
+
+
+def build_messages(req: dict, cfg: dict, budget_scale: float = 1.0) -> tuple[list[dict], dict]:
     msgs = req["messages"]
+    ctx, ws = cfg["context"], cfg["workspace"]
     pi_system = text_of(msgs[0]["content"]) if msgs and msgs[0]["role"] == "system" else ""
     cwd, project = parse_pi_system(pi_system)
     body = [m for m in msgs if m["role"] != "system"]
@@ -378,7 +552,7 @@ def build_messages(req: dict, budget_scale: float = 1.0) -> tuple[list[dict], di
     # The task is the first user message; the rest is grouped into steps.
     first_user = next((i for i, m in enumerate(norm) if m["role"] == "user"), None)
     task = norm[first_user] if first_user is not None else {"role": "user", "content": ""}
-    task = {**task, "content": clip(task["content"], 3000)}
+    task = {**task, "content": clip(task["content"], ctx["task_chars"])}
     rest = norm[first_user + 1:] if first_user is not None else norm
     groups: list[list[dict]] = []
     for m in rest:
@@ -388,33 +562,38 @@ def build_messages(req: dict, budget_scale: float = 1.0) -> tuple[list[dict], di
             groups.append([m])
 
     memory = ""
-    mem_path = os.path.join(cwd, ".pi", "MEMORY.md")
-    if os.path.isfile(mem_path):
+    mem_path = os.path.join(cwd, cfg["memory"]["path"])
+    if cfg["memory"]["enabled"] and os.path.isfile(mem_path):
         with open(mem_path, encoding="utf-8", errors="replace") as f:
-            memory = clip(f.read().strip(), MEMORY_CHARS)
+            memory = clip(f.read().strip(), ctx["memory_chars"])
 
-    workspace = workspace_context(cwd, task["content"], body, int(WORKSPACE_CHARS * budget_scale))
+    workspace = ""
+    if ws["enabled"]:
+        workspace = workspace_context(cwd, task["content"], body, int(ws["chars"] * budget_scale), ws)
 
     def system_text(log_lines: list[str]) -> str:
-        s = SYSTEM.format(cwd=cwd) + "\n\n" + workspace
-        if project:
-            s += "\n\nProject notes:\n" + clip(project, CONTEXT_FILE_CHARS)
+        s = cfg["system_prompt"].format(cwd=cwd)
+        if workspace:
+            s += "\n\n" + workspace
+        if project and ctx["project_notes_chars"] > 0:
+            s += "\n\nProject notes:\n" + clip(project, ctx["project_notes_chars"])
         if memory:
-            s += "\n\nYour notes (.pi/MEMORY.md):\n" + memory
-        if log_lines:
+            s += f"\n\nYour notes ({cfg['memory']['path']}):\n" + memory
+        if log_lines and ctx["log_lines"] > 0:
             s += ("\n\nEarlier steps (older messages were removed to save space):\n"
-                  + "\n".join(log_lines[-30:]))
+                  + "\n".join(log_lines[-ctx["log_lines"]:]))
         return s
 
-    tools = model_tools(req.get("tools") or [])
-    max_new = min(int(req.get("max_completion_tokens") or req.get("max_tokens") or MAX_NEW), MAX_NEW)
+    tools = model_tools(req.get("tools") or [], cfg)
+    cap_new = cfg["sampling"]["max_new_tokens"]
+    max_new = min(int(req.get("max_completion_tokens") or req.get("max_tokens") or cap_new), cap_new)
     budget = int((MAX_CTX - max_new - 300) * budget_scale) - est_tokens(tools) - est_tokens(task)
 
     # Keep the newest groups that fit; clip tool results (newest group less).
     kept: list[list[dict]] = []
     used = est_tokens(system_text([])) + 600       # room for the log lines
     for gi in range(len(groups) - 1, -1, -1):
-        cap = NEWEST_RESULT_CHARS if gi == len(groups) - 1 else OLDER_RESULT_CHARS
+        cap = ctx["newest_result_chars"] if gi == len(groups) - 1 else ctx["older_result_chars"]
         g = []
         for m in groups[gi]:
             m = dict(m)
@@ -426,7 +605,7 @@ def build_messages(req: dict, budget_scale: float = 1.0) -> tuple[list[dict], di
                     a = load_args(c["function"]["arguments"])
                     for k in ("content", "new_text", "old_text"):
                         if isinstance(a.get(k), str):
-                            a[k] = clip(a[k], 800)
+                            a[k] = clip(a[k], ctx["older_call_arg_chars"])
                     calls.append({**c, "function": {**c["function"], "arguments": json.dumps(a, ensure_ascii=False)}})
                 m["tool_calls"] = calls
             g.append(m)
@@ -527,8 +706,8 @@ def fix_edit(cwd: str, args: dict) -> tuple[dict, str | None]:
     return {**args, "old_text": actual, "new_text": new_fixed.strip("\n") if old.strip("\n") == old else new_fixed}, how
 
 
-def normalize_call(name: str, args: dict, tool_names: set[str], cwd: str) -> tuple[str, dict, str | None]:
-    """→ (pi tool name, pi arguments, problem or None)."""
+def normalize_call(name: str, args: dict, tool_names: set[str], cwd: str, rep: dict) -> tuple[str, dict, str | None]:
+    """→ (pi tool name, pi arguments, problem or None). `rep` = the config's repair switches."""
     name = TOOL_ALIASES.get(name, name)
     if name == "python" and "bash" in tool_names:
         code = args.get("code") or args.get("command") or args.get("script") or ""
@@ -538,29 +717,29 @@ def normalize_call(name: str, args: dict, tool_names: set[str], cwd: str) -> tup
         args = {"path": args.get("path", ""), "old_text": e.get("oldText", e.get("old_text", "")),
                 "new_text": e.get("newText", e.get("new_text", ""))}
     if name in TOOLS:     # rename only for our four tools; others keep their own parameter names
-        args = {(k if k in TOOLS[name][1] else ARG_ALIASES.get(k, k)): v for k, v in args.items()}
+        args = {(k if k in TOOLS[name][0] else ARG_ALIASES.get(k, k)): v for k, v in args.items()}
     if name not in tool_names:
         return name, args, f"unknown tool {name!r}; available: {', '.join(sorted(tool_names))}"
     if name in TOOLS:
-        missing = [k for k in TOOLS[name][2] if not isinstance(args.get(k), str) or (k != "new_text" and k != "content" and not args.get(k))]
+        missing = [k for k in TOOLS[name][1] if not isinstance(args.get(k), str) or (k != "new_text" and k != "content" and not args.get(k))]
         if missing:
             return name, args, f"{name} needs {', '.join(missing)}"
-        args = {k: v for k, v in args.items() if k in TOOLS[name][1]}
+        args = {k: v for k, v in args.items() if k in TOOLS[name][0]}
     for k in ("offset", "limit"):
         if k in args:
             try:
                 args[k] = int(args[k])
             except (TypeError, ValueError):
                 args.pop(k)
-    if name == "bash" and not HAVE_PYTHON and isinstance(args.get("command"), str):
+    if name == "bash" and rep["python3_rewrite"] and not HAVE_PYTHON and isinstance(args.get("command"), str):
         args["command"] = PYTHON_CMD.sub(lambda m: m.group(1) + "python3", args["command"])
     if name == "read" and isinstance(args.get("path"), str):
         full = args["path"] if os.path.isabs(args["path"]) else os.path.join(cwd, args["path"])
-        if os.path.isdir(full) and "bash" in tool_names:
+        if rep["read_dir_to_ls"] and os.path.isdir(full) and "bash" in tool_names:
             return "bash", {"command": f"ls -la {json.dumps(args['path'])}"}, None
-    if name == "read" and "limit" not in args:
-        args["limit"] = READ_LIMIT
-    if name == "write":
+    if name == "read" and "limit" not in args and rep["read_limit"]:
+        args["limit"] = rep["read_limit"]
+    if name == "write" and rep["write_guard"]:
         full = args["path"] if os.path.isabs(args["path"]) else os.path.join(cwd, args["path"])
         old = read_text(full) if os.path.isfile(full) else None
         if old and len(old.strip().split("\n")) >= 4 and \
@@ -568,7 +747,10 @@ def normalize_call(name: str, args: dict, tool_names: set[str], cwd: str) -> tup
             return name, args, (f"write would replace all of {args['path']} and drop most of it; "
                                 "change only the part you need with edit")
     if name == "edit":
-        args, _how = fix_edit(cwd, args)
+        if rep.get("reject_noop_edits") and args["old_text"] == args["new_text"]:
+            return name, args, "old_text and new_text are the same, so this edit changes nothing; write the fixed code in new_text"
+        if rep["edit_fuzzy"]:
+            args, _how = fix_edit(cwd, args)
         args = {"path": args["path"], "edits": [{"oldText": args["old_text"], "newText": args["new_text"]}]}
     return name, args, None
 
@@ -579,15 +761,14 @@ TOOL_START, TOOL_END = "<|tool_start|>", "<|tool_end|>"
 CHANGE_VERBS = re.compile(r"\b(fix|change|rename|create|add|implement|update|refactor|remove|delete|write|make|"
                           r"replace|edit|modify|set|move|convert)\b", re.IGNORECASE)
 FAILED = re.compile(r"Traceback \(most recent|Command exited with code [1-9]|\bError\b|\berror:|FAILED|"
-                    r"AssertionError|Could not find|No such file|command not found", re.IGNORECASE)
-MAX_FORCED_STEPS = 30
+                    r"AssertionError|Could not find|No such file|command not found|No changes made", re.IGNORECASE)
 
 
-def task_state(messages: list[dict]) -> dict:
+def task_state(messages: list[dict], duplicate_window: int = 4) -> dict:
     """What has happened so far in this pi session (pi-format messages)."""
     task = next((text_of(m.get("content")) for m in messages if m["role"] == "user"), "")
     results = {m.get("tool_call_id"): text_of(m.get("content")) for m in messages if m["role"] == "tool"}
-    steps, last_change, last_run, edited, last_ok = [], -1, -1, False, True
+    steps, last_change, last_run, edited, last_ok, last_run_ok = [], -1, -1, False, True, True
     fails_in_a_row = 0
     for m in messages:
         for c in m.get("tool_calls") or []:
@@ -598,32 +779,36 @@ def task_state(messages: list[dict]) -> dict:
             if name in ("edit", "write") and ok:
                 edited, last_change = True, len(steps)
             if name == "bash":
-                last_run = len(steps)
+                last_run, last_run_ok = len(steps), ok
             last_ok = ok
             fails_in_a_row = 0 if ok else fails_in_a_row + 1
     since_change = steps[last_change:] if last_change >= 0 else steps
+    edits_done = [st for st in steps if st[0] in ("edit", "write")]
     return {"task": task, "n_results": len(results), "n_steps": len(steps), "edited": edited,
-            "unverified_change": last_change > last_run, "last_failed": bool(steps) and not last_ok,
-            "wants_change": bool(CHANGE_VERBS.search(task)), "recent_calls": since_change[-4:],
-            "fails_in_a_row": fails_in_a_row}
+            "unverified_change": last_change > last_run,
+            "run_failed": last_run >= 0 and not last_run_ok and last_change < last_run, "last_failed": bool(steps) and not last_ok,
+            "wants_change": bool(CHANGE_VERBS.search(task)), "recent_calls": since_change[-duplicate_window:] if duplicate_window > 0 else [],
+            "fails_in_a_row": fails_in_a_row, "edits_done": edits_done}
 
 
-def should_continue(state: dict, reply: str) -> str | None:
+def should_continue(state: dict, reply: str, forcing: dict) -> str | None:
     """A reason to make the model act instead of ending its turn, or None."""
-    if state["n_steps"] >= MAX_FORCED_STEPS or state["fails_in_a_row"] >= 3:
+    reasons = forcing["reasons"]
+    if not forcing["enabled"] or state["n_steps"] >= forcing["max_steps"] \
+            or state["fails_in_a_row"] >= forcing["max_fails_in_a_row"]:
         return None
-    if REFUSAL.search(reply[:200]) and len(reply) < 600:
-        return "you can do this with the tools; take the first step"
-    if reply.rstrip().endswith("?") and len(reply) < 400:
-        return "don't ask; find the answer with the tools"
-    if state["wants_change"] and not state["edited"]:
-        return "the task asks for a change and no file has been changed yet; make the change with edit or write"
-    if state["unverified_change"]:
-        return "you changed code but haven't run it; check it with bash"
-    if state["last_failed"]:
-        return "the last call failed; fix the cause"
-    if ANNOUNCE.search(reply[:300]) and len(reply) < 800:
-        return "make the call now instead of describing it"
+    checks = [
+        ("refusal", REFUSAL.search(reply[:200]) and len(reply) < 600),
+        ("question", reply.rstrip().endswith("?") and len(reply) < 400),
+        ("no_change_yet", state["wants_change"] and not state["edited"]),
+        ("unverified_change", state["unverified_change"]),
+        ("last_failed", state["last_failed"]),
+        ("run_failed", state["run_failed"]),
+        ("announce", ANNOUNCE.search(reply[:300]) and len(reply) < 800),
+    ]
+    for key, hit in checks:
+        if hit and reasons.get(key):       # a rule is off when its note is empty or missing
+            return reasons[key]
     return None
 
 
@@ -631,7 +816,7 @@ def should_continue(state: dict, reply: str) -> str | None:
 class Proxy(BaseHTTPRequestHandler):
     upstream = "http://127.0.0.1:8000"
     log_path = ""
-    temperature = 0.2
+    config_path = DEFAULT_CONFIG
     protocol_version = "HTTP/1.1"
 
     def log_message(self, format, *args):  # quiet; same signature as the base class
@@ -684,23 +869,34 @@ class Proxy(BaseHTTPRequestHandler):
 
     def agent_turn(self, req: dict) -> tuple[dict, dict]:
         tool_names = {t.get("function", t)["name"] for t in req["tools"]}
-        state = task_state(req["messages"])
+        msgs = req["messages"]
+        cwd, _ = parse_pi_system(text_of(msgs[0]["content"]) if msgs and msgs[0]["role"] == "system" else "")
+        cfg = load_config(cwd, self.config_path)
+        smp, forcing, rep = cfg["sampling"], cfg["forcing"], cfg["repairs"]
+        state = task_state(req["messages"], rep["duplicate_window"])
         scale, info = 1.0, {}
         note: str | None = None
-        force = state["n_results"] == 0            # first step: always act
+        force = forcing["enabled"] and forcing["first_step"] and state["n_results"] == 0
+        if forcing.get("hard_stop_steps") and state["n_steps"] >= forcing["hard_stop_steps"]:
+            # Long loops are nearly always the same few calls; end the turn without asking the model.
+            msg = {"role": "assistant", "content": f"Stopping after {state['n_steps']} tool calls."}
+            return ({"id": f"chatcmpl-{uuid.uuid4().hex[:12]}", "object": "chat.completion", "created": int(time.time()),
+                     "model": req.get("model"), "choices": [{"index": 0, "message": msg, "finish_reason": "stop"}]},
+                    {"cwd": cwd, "hard_stop": True, "config": cfg.get("name", "default")})
         best = None
         free_reply = None
         plan_text = ""
         info_log: list[dict] = []
-        for attempt in range(4):
-            messages, info = build_messages(req, scale)
+        for attempt in range(smp["max_attempts"]):
+            messages, info = build_messages(req, cfg, scale)
             if note:
                 messages = messages + [{"role": "user", "content": "Note: " + note}]
-            body = {"model": req.get("model"), "messages": messages, "tools": model_tools(req["tools"]),
-                    "max_tokens": MAX_NEW, "temperature": self.temperature if attempt < 2 else 0.7,
-                    "top_p": 0.95}
+            body = {"model": req.get("model"), "messages": messages, "tools": model_tools(req["tools"], cfg),
+                    "max_tokens": smp["max_new_tokens"],
+                    "temperature": smp["temperature"] if attempt < smp["greedy_attempts"] else smp["retry_temperature"],
+                    "top_p": smp["top_p"]}
             if force:      # prefill the tool tag (after the model's own plan, if it wrote one)
-                plan = plan_text if plan_text and not REFUSAL.search(plan_text[:200]) else ""
+                plan = plan_text if forcing["plan_prefill"] and plan_text and not REFUSAL.search(plan_text[:200]) else ""
                 body["messages"] = messages + [{"role": "assistant", "content": (plan + "\n\n" if plan else "")
                                                 + TOOL_START}]
                 body.update(continue_final_message=True, add_generation_prompt=False)
@@ -720,13 +916,13 @@ class Proxy(BaseHTTPRequestHandler):
             content = (msg.get("content") or "").strip()
             raw_calls = [{"name": c["function"]["name"], "arguments": load_args(c["function"].get("arguments")),
                           "id": c.get("id")} for c in (msg.get("tool_calls") or [])]
-            if content and (force or not raw_calls):
+            if content and rep["json_calls"] and (force or not raw_calls):
                 text_calls = json_calls_in_text(content)
                 if text_calls:
                     raw_calls = text_calls + raw_calls
                     content = "" if force else content[: content.find('{"name"')].strip()
             content = content.replace(TOOL_END, "").replace(TOOL_START, "").strip()
-            if not raw_calls and content:
+            if not raw_calls and content and rep["fence_calls"]:
                 fence = FENCE.search(content)
                 if fence and ANNOUNCE.search(content[: fence.start()]) and fence.group(2).strip():
                     code = fence.group(2).strip()
@@ -737,18 +933,17 @@ class Proxy(BaseHTTPRequestHandler):
                     info["fence_call"] = True
             calls, problem = [], None
             for c in raw_calls:
-                name, args, prob = normalize_call(c["name"], c["arguments"], tool_names, info["cwd"])
+                name, args, prob = normalize_call(c["name"], c["arguments"], tool_names, info["cwd"], rep)
                 problem = problem or prob
                 calls.append({"id": c.get("id") or f"call_{uuid.uuid4().hex[:12]}", "type": "function",
                               "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}})
             if not problem:
                 for c in calls:
                     key = (c["function"]["name"], json.dumps(load_args(c["function"]["arguments"]), sort_keys=True))
-                    if key in state["recent_calls"]:
-                        problem = (f"you already ran {c['function']['name']} with these arguments and its result "
-                                   "is above; use it and take the next step")
+                    if key in state["recent_calls"] or (rep.get("no_repeat_edits") and key in state["edits_done"]):
+                        problem = rep["duplicate_note"].format(tool=c["function"]["name"])
             if not calls and not problem:
-                why = should_continue(state, content)
+                why = should_continue(state, content, forcing)
                 if why:
                     problem, force = why, True
             elif problem:
@@ -775,10 +970,11 @@ class Proxy(BaseHTTPRequestHandler):
             best = free_reply
             info["gave_up"] = True
         assert best is not None
-        info["state"] = {k: v for k, v in state.items() if k not in ("task", "recent_calls")}
+        info["state"] = {k: v for k, v in state.items() if k not in ("task", "recent_calls", "edits_done")}
         last_tool = next((text_of(m.get("content")) for m in reversed(req["messages"]) if m["role"] == "tool"), None)
         info["last_result"] = None if last_tool is None else last_tool[:300]
         info["attempts"] = info_log
+        info["config"] = cfg.get("name", "default")
         return best, info
 
     def stream(self, resp: dict) -> None:
@@ -813,10 +1009,11 @@ def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--upstream", default="http://127.0.0.1:8000")
     p.add_argument("--port", type=int, default=8001)
-    p.add_argument("--temperature", type=float, default=0.2)
+    p.add_argument("--config", default=DEFAULT_CONFIG, help="default harness config")
     p.add_argument("--log", default=os.path.expanduser("~/.pi/proxy_log.jsonl"))
     a = p.parse_args()
-    Proxy.upstream, Proxy.log_path, Proxy.temperature = a.upstream.rstrip("/"), a.log, a.temperature
+    Proxy.upstream, Proxy.log_path, Proxy.config_path = a.upstream.rstrip("/"), a.log, os.path.abspath(a.config)
+    load_config(os.getcwd(), Proxy.config_path)        # fail early on a broken config
     print(f"pi proxy on 127.0.0.1:{a.port} -> {Proxy.upstream}", flush=True)
     ThreadingHTTPServer(("127.0.0.1", a.port), Proxy).serve_forever()
 

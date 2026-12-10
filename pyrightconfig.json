@@ -1,4 +1,6 @@
 {
     "typeCheckingMode": "standard",
-    "pythonVersion": "3.12"
+    "pythonVersion": "3.12",
+    "extraPaths": ["scripts/rag", "scripts/agent"],
+    "exclude": ["scripts/agent/task_repos", "**/__pycache__", "**/node_modules", "**/.*"]
 }
