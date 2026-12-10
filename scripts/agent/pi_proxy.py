@@ -731,7 +731,19 @@ def fix_edit(cwd: str, args: dict) -> tuple[dict, str | None]:
     return {**args, "old_text": actual, "new_text": new_fixed.strip("\n") if old.strip("\n") == old else new_fixed}, how
 
 
-def normalize_call(name: str, args: dict, tool_names: set[str], cwd: str, rep: dict) -> tuple[str, dict, str | None]:
+KEEP_TESTS = re.compile(r"\b(?:don'?t|do not|never|without)\s+(?:chang|modif|edit|touch|rewrit)\w*\s+(?:the\s+|any\s+)?tests?\b",
+                        re.IGNORECASE)
+
+
+def is_test_file(path: str) -> bool:
+    parts = os.path.normpath(path).split(os.sep)
+    base = parts[-1]
+    return any(p in ("tests", "test") for p in parts[:-1]) or base == "conftest.py" or \
+        (base.endswith(".py") and (base.startswith("test_") or base.endswith("_test.py")))
+
+
+def normalize_call(name: str, args: dict, tool_names: set[str], cwd: str, rep: dict,
+                   task: str = "") -> tuple[str, dict, str | None]:
     """→ (pi tool name, pi arguments, problem or None). `rep` = the config's repair switches."""
     name = TOOL_ALIASES.get(name, name)
     if name == "python" and "bash" in tool_names:
@@ -764,6 +776,10 @@ def normalize_call(name: str, args: dict, tool_names: set[str], cwd: str, rep: d
             return "bash", {"command": f"ls -la {json.dumps(args['path'])}"}, None
     if name == "read" and "limit" not in args and rep["read_limit"]:
         args["limit"] = rep["read_limit"]
+    if name in ("edit", "write") and rep.get("protect_tests") and isinstance(args.get("path"), str) \
+            and is_test_file(args["path"]) and KEEP_TESTS.search(task):
+        return name, args, (f"the task says not to change the tests, so {args['path']} stays as it is; "
+                            "fix the package code the failing test calls")
     if name == "write" and rep["write_guard"]:
         full = args["path"] if os.path.isabs(args["path"]) else os.path.join(cwd, args["path"])
         old = read_text(full) if os.path.isfile(full) else None
@@ -960,7 +976,8 @@ class Proxy(BaseHTTPRequestHandler):
                     info["fence_call"] = True
             calls, problem = [], None
             for c in raw_calls:
-                name, args, prob = normalize_call(c["name"], c["arguments"], tool_names, info["cwd"], rep)
+                name, args, prob = normalize_call(c["name"], c["arguments"], tool_names, info["cwd"], rep,
+                                                  state["task"])
                 problem = problem or prob
                 if name == "edit" and "edits" not in args:   # early exits skip the conversion; pi needs its format
                     # (this reply is still sent if every retry has a problem)

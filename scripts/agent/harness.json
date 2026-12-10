@@ -69,6 +69,7 @@
     "no_repeat_edits": true,
     "reject_noop_edits": true,
     "block_bad_calls": true,
+    "protect_tests": true,
     "duplicate_note": "you already ran {tool} with these arguments and its result is above; use it and take the next step"
   }
 }
