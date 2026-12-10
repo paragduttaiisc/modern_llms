@@ -1,5 +1,6 @@
 """vLLM plugin (entry point `vllm.general_plugins`): registers the config,
-marks the model type as MLA, and registers the model class. vLLM calls
+marks the model type as MLA, registers the model class and the `modern`
+tool-call parser (tool_parser.py). vLLM calls
 `register()` in every process it starts."""
 from .config import MODEL_TYPE, ModernMLAConfig
 
@@ -30,3 +31,7 @@ def register() -> None:
 
     if ARCH not in ModelRegistry.get_supported_archs():
         ModelRegistry.register_model(ARCH, "modern_vllm.model:ModernForCausalLM")
+
+    # `--tool-call-parser modern` (lazy: imported only by the API server)
+    from vllm.tool_parsers.abstract_tool_parser import ToolParserManager
+    ToolParserManager.register_lazy_module("modern", "modern_vllm.tool_parser", "ModernToolParser")

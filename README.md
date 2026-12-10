@@ -406,8 +406,12 @@ python vllm_plugin/convert.py models/<Run>/checkpoint-xxx models/my_llm_vllm
 python vllm_plugin/quantize_nvfp4.py models/<Run>/checkpoint-xxx models/my_llm_nvfp4a16 \
     --calib data/SFT/train_000 --a16
 
-vllm serve models/my_llm_nvfp4a16
+vllm serve models/my_llm_nvfp4a16 --enable-auto-tool-choice --tool-call-parser modern
 ```
+
+**OpenAI-compatible chat and tools:** the plugin registers a `modern` tool-call parser (`modern_vllm/tool_parser.py`), so `tools=[...]` requests return OpenAI `tool_calls`, streamed or not, and parallel calls come back as separate calls. Any OpenAI client works: agents, chat UIs. `convert.py` also lists `<|im_end|>` as an end-of-sequence token, so chat turns stop where they should. Serve in no-think mode, without a reasoning parser: vLLM's built-in ones either break the tool parsing or misread our no-think prompt, which already ends with `</think>`.
+
+On the RTX 5060 laptop (8 GB), the GRPO model in NVFP4 W4A16 with the FP8 cache, at 8k context and up to 16 requests, has room for 312k cache tokens. It decodes 288 tokens/s for one request and about 1,660 tokens/s in total across 16.
 
 The numbers below are for the instruction-tuned 2.72B-total / 0.85B-active MoE (24 layers, 16 heads of dimension 96, 8 experts with 2 active), the language model of the VLM's stage 2 checkpoint.
 

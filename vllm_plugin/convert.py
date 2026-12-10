@@ -65,11 +65,24 @@ def write_folder(ckpt: str, out: str, cfg: dict, tokenizer: str = DEFAULT_TOKENI
     os.makedirs(out, exist_ok=True)
     with open(os.path.join(out, "config.json"), "w") as f:
         json.dump(cfg, f, indent=2)
-    gen = os.path.join(ckpt, "generation_config.json")
-    if os.path.exists(gen):
-        shutil.copy(gen, out)
     for f in os.listdir(tokenizer):
         shutil.copy(os.path.join(tokenizer, f), out)
+    # Chat turns end with <|im_end|>; checkpoints only list <|endoftext|> as EOS, so
+    # without this a chat request runs to max_tokens (vLLM stops on generation_config's
+    # eos_token_id list).
+    gen_cfg = {}
+    gen = os.path.join(ckpt, "generation_config.json")
+    if os.path.exists(gen):
+        with open(gen) as f:
+            gen_cfg = json.load(f)
+    with open(os.path.join(tokenizer, "tokenizer.json")) as f:
+        ids = {t["content"]: t["id"] for t in json.load(f)["added_tokens"]}
+    eos = gen_cfg.get("eos_token_id", cfg.get("eos_token_id", 0))
+    eos = eos if isinstance(eos, list) else [eos]
+    gen_cfg["eos_token_id"] = [ids[t] for t in ("<|im_end|>", "<|endoftext|>") if t in ids] + \
+        [e for e in eos if e not in ids.values()]
+    with open(os.path.join(out, "generation_config.json"), "w") as f:
+        json.dump(gen_cfg, f, indent=2)
     dst = os.path.join(out, "model.safetensors")
     if link_weights and not os.path.exists(dst):
         os.symlink(os.path.abspath(os.path.join(ckpt, "model.safetensors")), dst)
