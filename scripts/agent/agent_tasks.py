@@ -271,8 +271,74 @@ def feature_tasks(repo: str) -> list[dict]:
 
 
 # ---- materialize and check (used by agent_eval.py) ----------------------------------------------
+def test_fraction(root: str, tests: str = "tests") -> float:
+    """Fraction of tests that pass (whole suite, no -x); 0 if collection fails."""
+    r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", tests],
+                       cwd=root, capture_output=True, text=True, timeout=120, check=False,
+                       env={**os.environ, "COLUMNS": "300", "PYTHONDONTWRITEBYTECODE": "1"})
+    out = r.stdout + r.stderr
+    passed = sum(int(x) for x in re.findall(r"(\d+) passed", out))
+    failed = sum(int(x) for x in re.findall(r"(\d+) (?:failed|error)", out))
+    return passed / (passed + failed) if passed + failed else 0.0
+
+
+def _read(path: str) -> str:
+    if not os.path.exists(path):
+        return ""
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+
+_start_fraction: dict[str, float] = {}
+
+
+def start_fraction(task: dict) -> float:
+    """Test pass fraction of the untouched task (bug tasks: with the mutation in place)."""
+    if task["id"] not in _start_fraction:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = os.path.join(tmp, "w")
+            materialize(task, d)
+            check(task, d)
+            _start_fraction[task["id"]] = test_fraction(d)
+    return _start_fraction[task["id"]]
+
+
+def partial_score(task: dict, root: str) -> float:
+    """Dense credit for a failed task, in [-0.5, 1) (call after check(), which restored the tests).
+
+    bug: 0.25 for editing the mutated file, 0.25 for changing the mutated line, plus 0.5 x the share of
+    the initially failing tests that now pass (negative when tests that passed now fail).
+    rename: 0.5 x share of old-name uses removed from the package + 0.5 x test pass fraction.
+    feature: 0.3 if the new name is defined in the package + 0.7 x hidden test pass fraction."""
+    if task["kind"] == "bug":
+        p = task["patch"][0]
+        src = _read(os.path.join(root, p["file"]))
+        mutated = _read(os.path.join(REPOS, task["repo"], p["file"])).replace(p["old"] + "\n", p["new"] + "\n")
+        f0 = start_fraction(task)
+        gain = (test_fraction(root) - f0) / (1 - f0) if f0 < 1 else 0.0
+        return 0.25 * (src != mutated) + 0.25 * (p["new"] + "\n" not in src) + 0.5 * max(-1.0, min(1.0, gain))
+    if task["kind"] == "rename":
+        old = task["detail"]["old"]
+
+        def count(top: str) -> int:
+            n = 0
+            for dp, dns, fns in os.walk(top):
+                dns[:] = [x for x in dns if x != "tests" and not x.startswith(".")]
+                n += sum(len(re.findall(rf"\b{re.escape(old)}\b", _read(os.path.join(dp, fn))))
+                         for fn in fns if fn.endswith(".py"))
+            return n
+        before = count(os.path.join(REPOS, task["repo"]))
+        return 0.5 * (1 - count(root) / before if before else 0) + 0.5 * test_fraction(root)
+    name = re.search(r"`(\w+)", task["prompt"])
+    defined = bool(name) and subprocess.run(
+        ["grep", "-rqE", rf"def {name.group(1)}\b|{name.group(1)}\s*[:=]", "--include=*.py", "--exclude-dir=tests", "."],
+        cwd=root, check=False).returncode == 0
+    return 0.3 * defined + 0.7 * test_fraction(root, "tests/test_hidden.py")
+
+
 def materialize(task: dict, dest: str) -> None:
-    shutil.copytree(os.path.join(REPOS, task["repo"]), dest, ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache"))
+    shutil.copytree(os.path.join(REPOS, task["repo"]), dest,
+                    ignore=shutil.ignore_patterns("__pycache__", ".pytest_cache"))
     apply_patch(dest, task["patch"])
 
 

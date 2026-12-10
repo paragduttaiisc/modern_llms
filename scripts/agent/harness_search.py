@@ -7,8 +7,9 @@ Each candidate is an override (deep-merged over harness.json, like a workspace's
 `.pi/harness.json`) and is scored by running every train task through pi.
 Candidates of one round run `--parallel` at a time (each with `--workers`
 pi processes; vLLM serves 16 sequences). The best override so far is kept,
-and a candidate replaces it only if it passes at least `--min-gain` more
-tasks (one sampled run per task is noisy).
+and a candidate replaces it only if its score (1 per passed task plus partial
+credit for failed ones, see agent_tasks.partial_score) is at least `--min-gain`
+higher (one sampled run per task is noisy).
 
 Proposers:
   - grid: one-knob changes of the current best, from SPACE, not tried yet.
@@ -98,9 +99,9 @@ def evaluate(override: dict, name: str, out_dir: str, split: str, workers: int, 
         return json.load(f)
 
 
-def score(res: dict) -> tuple[int, int]:
-    """(tasks passed, -model calls): more passes first, then cheaper."""
-    return res["summary"]["all"]["pass"], -res["proxy"]["calls"]
+def score(res: dict) -> tuple[float, int]:
+    """(total score: 1 per passed task plus partial credit, -model calls)."""
+    return res["summary"]["all"].get("score", res["summary"]["all"]["pass"]), -res["proxy"]["calls"]
 
 
 def grid_proposals(best: dict, base: dict, tried: set[str], k: int) -> list[tuple[str, dict]]:
@@ -158,7 +159,8 @@ auto-checked coding tasks passed (bug fixes from failing tests, renames, small f
 Default config:
 {base}
 
-History (override -> passed/total, model calls):
+History (override -> passed/total, score = passes + partial credit for edits of the right file/line and the
+fraction of tests passing, model calls):
 {history}
 
 Current best override:
@@ -187,8 +189,8 @@ single ```json block."""
 
 def claude_proposal(base: dict, best: dict, history: list[dict], best_res: dict, log_path: str,
                     model: str, pending: list[dict]) -> tuple[str, dict]:
-    hist = "\n".join(f"- {h['name']}: {json.dumps(h['override'])[:600]} -> {h['pass']}/{h['n']}, "
-                     f"{h['calls']} calls" for h in history)
+    hist = "\n".join(f"- {h['name']}: {json.dumps(h['override'])[:600]} -> {h['pass']}/{h['n']} passed, "
+                     f"score {h['score']}, {h['calls']} calls" for h in history)
     prompt = CLAUDE_PROMPT.format(base=json.dumps(base, indent=1), history=hist, best=json.dumps(best, indent=1),
                                   pending="\n".join(json.dumps(x)[:600] for x in pending) or "(none)",
                                   failures=failure_digest(best_res, log_path))
@@ -213,7 +215,7 @@ def main() -> None:
     p.add_argument("--parallel", type=int, default=2)
     p.add_argument("--workers", type=int, default=8)
     p.add_argument("--timeout", type=int, default=300)
-    p.add_argument("--min-gain", type=int, default=2)
+    p.add_argument("--min-gain", type=float, default=1.5)
     p.add_argument("--final-test", action="store_true")
     p.add_argument("--log", default=os.path.expanduser("~/.pi/proxy_log.jsonl"))
     a = p.parse_args()
@@ -230,11 +232,12 @@ def main() -> None:
 
     def record(name: str, ov: dict, res: dict, note: str = "") -> None:
         h = {"name": name, "override": ov, "pass": res["summary"]["all"]["pass"], "n": res["summary"]["all"]["n"],
+             "score": res["summary"]["all"].get("score"),
              "calls": res["proxy"]["calls"], "by_kind": res["summary"], "note": note}
         history.append(h)
         with open(hist_path, "a") as f:
             f.write(json.dumps(h) + "\n")
-        print(f"{name:<40} {h['pass']}/{h['n']}  calls {h['calls']}  {note[:80]}", flush=True)
+        print(f"{name:<12} {h['pass']}/{h['n']}  score {h['score']}  calls {h['calls']}  {note[:80]}", flush=True)
 
     best_res = evaluate(best, "r00-start", a.out, "train", a.workers, a.timeout)
     record("r00-start", best, best_res)
@@ -274,7 +277,8 @@ def main() -> None:
         for name, ov in (("final-default", {}), ("final-best", best)):
             res = evaluate(ov, name, a.out, "test", a.workers, a.timeout)
             s = res["summary"]["all"]
-            print(f"held-out {name}: {s['pass']}/{s['n']}  calls {res['proxy']['calls']}", flush=True)
+            print(f"held-out {name}: {s['pass']}/{s['n']}  score {s.get('score')}  calls {res['proxy']['calls']}",
+                  flush=True)
 
 
 if __name__ == "__main__":

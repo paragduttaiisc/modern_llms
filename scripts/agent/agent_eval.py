@@ -22,7 +22,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from agent_tasks import check, materialize
+from agent_tasks import check, materialize, partial_score
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -47,7 +47,8 @@ def run_one(task: dict, root: str, harness: dict | None, timeout: int, pi: str) 
             proc.wait()
     seconds = time.time() - t0
     ok, log = check(task, root)
-    return {"id": task["id"], "kind": task["kind"], "split": task["split"], "pass": ok,
+    score = 1.0 if ok else round(partial_score(task, root), 3)
+    return {"id": task["id"], "kind": task["kind"], "split": task["split"], "pass": ok, "score": score,
             "timeout": timed_out, "seconds": round(seconds, 1), "check_tail": "" if ok else log[-300:]}
 
 
@@ -80,11 +81,12 @@ def proxy_stats(log_path: str, start_line: int) -> dict[str, dict]:
 
 
 def summarize(results: list[dict]) -> dict:
-    by: dict[str, list[bool]] = {}
+    by: dict[str, list[dict]] = {}
     for r in results:
-        by.setdefault(r["kind"], []).append(r["pass"])
-        by.setdefault("all", []).append(r["pass"])
-    return {k: {"pass": sum(v), "n": len(v), "rate": round(sum(v) / len(v), 3)} for k, v in by.items()}
+        by.setdefault(r["kind"], []).append(r)
+        by.setdefault("all", []).append(r)
+    return {k: {"pass": sum(r["pass"] for r in v), "n": len(v), "rate": round(sum(r["pass"] for r in v) / len(v), 3),
+                "score": round(sum(r["score"] for r in v), 2)} for k, v in by.items()}
 
 
 def main() -> None:
@@ -132,7 +134,7 @@ def main() -> None:
             r = fut.result()
             r["dir"] = root
             results.append(r)
-            print(f"{'PASS' if r['pass'] else 'fail'} {r['id']:<24} {r['seconds']:6.1f}s"
+            print(f"{'PASS' if r['pass'] else 'fail'} {r['id']:<24} {r['score']:5.2f} {r['seconds']:6.1f}s"
                   + (" (timeout)" if r["timeout"] else ""), flush=True)
     stats = proxy_stats(a.log, start_line)
     for r in results:
