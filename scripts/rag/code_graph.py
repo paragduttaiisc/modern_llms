@@ -35,6 +35,7 @@ import os
 import re
 import warnings
 from collections import Counter
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, field
 
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "site-packages", "build", "dist"}
@@ -49,7 +50,7 @@ class Module:
     source: str
     lines: list[str]
     tree: ast.Module | None
-    defs: dict[str, ast.AST] = field(default_factory=dict)       # top-level name -> node
+    defs: dict[str, ast.stmt] = field(default_factory=dict)       # top-level name -> node
     imports: dict[str, tuple] = field(default_factory=dict)      # local name -> import spec
     star: list[tuple] = field(default_factory=list)              # star-import specs
 
@@ -112,7 +113,7 @@ def _first_doc_line(node: ast.AST) -> str | None:
 
 
 class PyRepo:
-    def __init__(self, root: str, exclude: set[str] = frozenset()):
+    def __init__(self, root: str, exclude: AbstractSet[str] = frozenset()):
         self.root = root
         self.modules: dict[str, Module] = {}
         self.by_suffix: dict[str, list[str]] = {}
@@ -191,7 +192,7 @@ class PyRepo:
             return (-common, len(c))
         return min(cands, key=closeness)
 
-    def resolve(self, spec: tuple, from_path: str, depth: int = 0):
+    def resolve(self, spec: tuple, from_path: str, depth: int = 0) -> tuple[str, ...] | None:
         """-> ("def", path, name) | ("mod", path) | None."""
         if depth > 3:
             return None
@@ -204,7 +205,7 @@ class PyRepo:
             return None
         return self.resolve_name(p, name, depth)
 
-    def resolve_name(self, path: str, name: str, depth: int = 0):
+    def resolve_name(self, path: str, name: str, depth: int = 0) -> tuple[str, ...] | None:
         m = self.modules[path]
         if name in m.defs:
             return ("def", path, name)
@@ -245,7 +246,7 @@ class PyRepo:
         doc = _first_doc_line(fn)
         return sig + (f'\n{indent}"""{doc}"""' if doc else "") + f"\n{indent}..."
 
-    def render_class(self, m: Module, cls: ast.ClassDef, focus: set[str] = frozenset(),
+    def render_class(self, m: Module, cls: ast.ClassDef, focus: AbstractSet[str] = frozenset(),
                      init_lines: int = 15) -> str:
         start = cls.decorator_list[0].lineno if cls.decorator_list else cls.lineno
         out = [self._seg(m, start, cls.lineno).rstrip()]
@@ -271,7 +272,7 @@ class PyRepo:
                 out.append(self._seg(m, node.lineno, node.lineno).rstrip() + " ...")
         return "\n".join(out)
 
-    def render_def(self, path: str, name: str, focus: set[str] = frozenset()) -> str:
+    def render_def(self, path: str, name: str, focus: AbstractSet[str] = frozenset()) -> str:
         m = self.modules[path]
         node = m.defs[name]
         if isinstance(node, ast.ClassDef):
@@ -299,7 +300,7 @@ class PyRepo:
         exclude = {path} if exclude is None else exclude
         lines = prefix.split("\n")
         # local name -> resolution
-        bound: dict[str, tuple] = {}
+        bound: dict[str, tuple[str, ...]] = {}
         star_mods: list[str] = []
         for local, spec in parse_prefix_imports(prefix):
             if spec[0] == "star":
@@ -410,7 +411,7 @@ class BM25Chunks:
     """CrossCodeEval-style windows over every source file of a repo (one language)."""
 
     def __init__(self, root: str, ext: str = ".py", window: int = 10, stride: int = 5,
-                 exclude: set[str] = frozenset()):
+                 exclude: AbstractSet[str] = frozenset()):
         self.chunks: list[tuple[str, int, str]] = []
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS and not d.startswith("."))
@@ -437,7 +438,7 @@ class BM25Chunks:
         self.idf = {w: math.log(1 + (n - d + 0.5) / (d + 0.5)) for w, d in df.items()}
 
     def search(self, query: str, k: int = 10, files: set[str] | None = None,
-               exclude: set[str] = frozenset(), k1: float = 1.5, b: float = 0.75) -> list[tuple[float, str, int, str]]:
+               exclude: AbstractSet[str] = frozenset(), k1: float = 1.5, b: float = 0.75) -> list[tuple[float, str, int, str]]:
         q = Counter(_toks(query))
         scored = []
         for i, tf in enumerate(self.tf):
