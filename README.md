@@ -188,7 +188,8 @@ scripts/
 ├── vlm/                    VLM data building and benchmarks (ours and external models)
 ├── rl/                     GRPO trainer, vLLM rollout servers, pass@k
 ├── lora/                   LoRA task prep, training, evaluation
-└── rag/                    Retrieval experiments (CrossCodeEval)
+├── rag/                    Retrieval experiments (CrossCodeEval)
+└── agent/                  pi coding-agent proxy for the 8k model, small agent benchmark
 vllm_plugin/
 ├── modern_vllm/            vLLM model (MLA with latent cache), NVFP4 / INT4 quantization math
 ├── convert.py              Training checkpoint → vLLM model folder
@@ -412,6 +413,16 @@ vllm serve models/my_llm_nvfp4a16 --enable-auto-tool-choice --tool-call-parser m
 **OpenAI-compatible chat and tools:** the plugin registers a `modern` tool-call parser (`modern_vllm/tool_parser.py`), so `tools=[...]` requests return OpenAI `tool_calls`, streamed or not, and parallel calls come back as separate calls. Any OpenAI client works: agents, chat UIs. `convert.py` also lists `<|im_end|>` as an end-of-sequence token, so chat turns stop where they should. Serve in no-think mode, without a reasoning parser: vLLM's built-in ones either break the tool parsing or misread our no-think prompt, which already ends with `</think>`.
 
 On the RTX 5060 laptop (8 GB), the GRPO model in NVFP4 W4A16 with the FP8 cache, at 8k context and up to 16 requests, has room for 312k cache tokens. It decodes 288 tokens/s for one request and about 1,660 tokens/s in total across 16.
+
+### Coding agent (pi) — experimental
+
+`scripts/agent/pi_proxy.py` sits between the [pi](https://github.com/badlogic/pi-mono) coding agent and the vLLM server, and rewrites every request for an 8k model trained on short prompts and flat tool schemas:
+- **Prompt and tools:** a short system prompt and flat tool schemas instead of pi's.
+- **Context:** the file tree, the current content of the relevant files, and keyword hits, re-read from disk every turn. Old steps become one-line notes.
+- **Working memory:** a `.pi/MEMORY.md` the model keeps itself.
+- **Repairs and forcing:** malformed calls are repaired, and `edit` snippets are matched against the file. A tool call is forced (by prefilling the tool tag) while the task clearly isn't done.
+
+`scripts/agent/pi_bench.py` runs small tasks checked by running code. With the proxy, the model reliably fixes a bug in a named file. It is not yet a dependable agent: 3 of 12 runs pass. It edits the wrong file, quotes non-existent text, and claims success. Its tool-calling data was mostly single API calls, not multi-step coding. A typical agent step sends ~5.8k prompt tokens and generates ~100, in 0.7 s median.
 
 The numbers below are for the instruction-tuned 2.72B-total / 0.85B-active MoE (24 layers, 16 heads of dimension 96, 8 experts with 2 active), the language model of the VLM's stage 2 checkpoint.
 
