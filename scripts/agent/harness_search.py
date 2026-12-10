@@ -1,6 +1,6 @@
 """Search over pi_proxy harness configs, scored by agent_eval.py on the train split.
 
-    python scripts/agent/harness_search.py --out runs/harness/grid1 [--proposer grid|claude] [--rounds 6]
+    python scripts/agent/harness_search.py --out runs/harness/grid1 [--proposer grid|claude|api] [--rounds 6]
                                            [--per-round 3] [--parallel 2] [--final-test]
 
 Each candidate is an override (deep-merged over harness.json, like a workspace's
@@ -16,6 +16,8 @@ Proposers:
   - claude: `claude -p` gets the current best override, the history of scores
     and transcripts of failed tasks, and answers with a new override (JSON).
     This uses the Claude Code CLI and its account.
+  - api: the same prompt to an OpenAI-compatible server (--api-url, model --claude-model), e.g. a local
+    Qwen served with SGLang.
 
 With --final-test, the best override and the default config are both run on
 the held-out split at the end.
@@ -29,6 +31,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -123,6 +126,14 @@ def grid_proposals(best: dict, base: dict, tried: set[str], k: int) -> list[tupl
     return out
 
 
+def _model_call(c: dict) -> str:
+    """A logged call as the model wrote it (the proxy log holds pi's format, e.g. edit's `edits` list)."""
+    from pi_proxy import load_args, to_model_args
+    name = c["function"]["name"]
+    args = json.dumps(to_model_args(name, load_args(c["function"]["arguments"])), ensure_ascii=False)
+    return f"{name}({args[:140]})"
+
+
 def failure_digest(res: dict, log_path: str, max_tasks: int = 6) -> str:
     """Short transcripts (proxy view) of failed tasks for the proposer."""
     failed = [r for r in res["results"] if not r["pass"]][:max_tasks]
@@ -139,8 +150,7 @@ def failure_digest(res: dict, log_path: str, max_tasks: int = 6) -> str:
             cwd = os.path.realpath(e["info"].get("cwd") or "")
             if cwd in steps and len(steps[cwd]) < 14:
                 r = e["reply"]
-                calls = "; ".join(f"{c['function']['name']}({c['function']['arguments'][:140]})"
-                                  for c in r.get("tool_calls") or [])
+                calls = "; ".join(_model_call(c) for c in r.get("tool_calls") or [])
                 last = (e["info"].get("last_result") or "")[:160].replace("\n", " | ")
                 steps[cwd].append(f"  result before: {last}\n  reply: {(r.get('content') or '')[:160]!r} "
                                   f"calls: {calls} problem: {e['info'].get('problem')}")
@@ -187,28 +197,48 @@ values: none, bm25, graph, graph_bm25. Answer with a short rationale (2-3 senten
 single ```json block."""
 
 
-def claude_proposal(base: dict, best: dict, history: list[dict], best_res: dict, log_path: str,
-                    model: str, pending: list[dict]) -> tuple[str, dict]:
+def llm_proposal(base: dict, best: dict, history: list[dict], best_res: dict, log_path: str,
+                 model: str, pending: list[dict], api_url: str = "") -> tuple[str, dict]:
+    """Ask a stronger model for a new override: `claude -p` (default) or an OpenAI-compatible server (api_url)."""
     hist = "\n".join(f"- {h['name']}: {json.dumps(h['override'])[:600]} -> {h['pass']}/{h['n']} passed, "
                      f"score {h['score']}, {h['calls']} calls" for h in history)
     prompt = CLAUDE_PROMPT.format(base=json.dumps(base, indent=1), history=hist, best=json.dumps(best, indent=1),
                                   pending="\n".join(json.dumps(x)[:600] for x in pending) or "(none)",
                                   failures=failure_digest(best_res, log_path))
-    cmd = ["claude", "-p", "--output-format", "text"] + (["--model", model] if model else [])
-    with tempfile.TemporaryDirectory() as empty:      # no project files / CLAUDE.md in the proposer's context
-        r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=900, check=False, cwd=empty)
-    m = re.findall(r"```json\s*(\{.*?\})\s*```", r.stdout, re.DOTALL)
+    if api_url:
+        # No thinking: at ~12 tok/s a long reasoning trace costs minutes and can use up max_tokens.
+        body = {"model": model, "messages": [{"role": "user", "content": prompt}], "temperature": 0.7,
+                "max_tokens": 6000, "chat_template_kwargs": {"enable_thinking": False}}
+        text = err = ""
+        for _ in range(3):
+            req = urllib.request.Request(api_url.rstrip("/") + "/chat/completions", json.dumps(body).encode(),
+                                         {"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=1800) as resp:
+                msg = json.load(resp)["choices"][0]["message"]
+            text = re.sub(r"<think>.*?</think>", "", msg.get("content") or "", flags=re.DOTALL)
+            if "```json" not in text:              # the override may have ended up in the reasoning
+                text = text + "\n" + (msg.get("reasoning_content") or "")
+            if re.search(r"```json\s*\{", text):
+                break
+            err = f"attempt without JSON (finish chars {len(text)})"
+    else:
+        cmd = ["claude", "-p", "--output-format", "text"] + (["--model", model] if model else [])
+        with tempfile.TemporaryDirectory() as empty:      # no project files / CLAUDE.md in the proposer's context
+            r = subprocess.run(cmd, input=prompt, capture_output=True, text=True, timeout=900, check=False, cwd=empty)
+        text, err = r.stdout, r.stderr
+    m = re.findall(r"```json\s*(\{.*?\})\s*```", text, re.DOTALL)
     if not m:
-        raise RuntimeError(f"no JSON override in claude's answer:\n{r.stdout[-2000:]}\n{r.stderr[-1000:]}")
-    rationale = r.stdout[: r.stdout.find("```")].strip()[:500]
+        raise RuntimeError(f"no JSON override in the proposer's answer:\n{text[-2000:]}\n{err[-1000:]}")
+    rationale = text[: text.find("```")].strip()[:500]
     return rationale, json.loads(m[-1])
 
 
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--out", required=True, help="directory for candidates, results and history")
-    p.add_argument("--proposer", default="grid", choices=["grid", "claude"])
-    p.add_argument("--claude-model", default="haiku")
+    p.add_argument("--proposer", default="grid", choices=["grid", "claude", "api"])
+    p.add_argument("--claude-model", default="haiku", help="model for --proposer claude or api")
+    p.add_argument("--api-url", default="", help="OpenAI-compatible base URL for --proposer api (e.g. SGLang)")
     p.add_argument("--start", default="", help="override to start from (JSON file)")
     p.add_argument("--rounds", type=int, default=6)
     p.add_argument("--per-round", type=int, default=3)
@@ -249,8 +279,8 @@ def main() -> None:
         else:
             props = []
             for _ in range(a.per_round):
-                rationale, ov = claude_proposal(base, best, history, best_res, a.log, a.claude_model,
-                                                [x[1] for x in props])
+                rationale, ov = llm_proposal(base, best, history, best_res, a.log, a.claude_model,
+                                             [x[1] for x in props], a.api_url if a.proposer == "api" else "")
                 props.append(("claude", ov, rationale))
         if not props:
             print("search space exhausted")

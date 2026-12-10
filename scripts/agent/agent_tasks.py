@@ -328,7 +328,7 @@ def partial_score(task: dict, root: str) -> float:
                          for fn in fns if fn.endswith(".py"))
             return n
         before = count(os.path.join(REPOS, task["repo"]))
-        return 0.5 * (1 - count(root) / before if before else 0) + 0.5 * test_fraction(root)
+        return 0.5 * (max(0.0, 1 - count(root) / before) if before else 0) + 0.5 * test_fraction(root)
     name = re.search(r"`(\w+)", task["prompt"])
     defined = bool(name) and subprocess.run(
         ["grep", "-rqE", rf"def {name.group(1)}\b|{name.group(1)}\s*[:=]", "--include=*.py", "--exclude-dir=tests", "."],

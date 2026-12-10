@@ -572,7 +572,7 @@ def build_messages(req: dict, cfg: dict, budget_scale: float = 1.0) -> tuple[lis
         workspace = workspace_context(cwd, task["content"], body, int(ws["chars"] * budget_scale), ws)
 
     def system_text(log_lines: list[str]) -> str:
-        s = cfg["system_prompt"].format(cwd=cwd)
+        s = cfg["system_prompt"].replace("{cwd}", cwd)
         if workspace:
             s += "\n\n" + workspace
         if project and ctx["project_notes_chars"] > 0:
@@ -935,6 +935,10 @@ class Proxy(BaseHTTPRequestHandler):
             for c in raw_calls:
                 name, args, prob = normalize_call(c["name"], c["arguments"], tool_names, info["cwd"], rep)
                 problem = problem or prob
+                if name == "edit" and "edits" not in args:   # early exits skip the conversion; pi needs its format
+                    # (this reply is still sent if every retry has a problem)
+                    args = {"path": args.get("path", ""), "edits": [{"oldText": str(args.get("old_text", "")),
+                                                                     "newText": str(args.get("new_text", ""))}]}
                 calls.append({"id": c.get("id") or f"call_{uuid.uuid4().hex[:12]}", "type": "function",
                               "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)}})
             if not problem:
